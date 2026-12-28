@@ -1,0 +1,33 @@
+.DS_Store
+
+# Binaries & build outputs
+bin/
+dist/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+/bronze
+
+# Go test & coverage artifacts
+*.test
+*.out
+coverage.txt
+coverage.html
+
+# Go workspace
+go.work
+go.work.sum
+
+# Web dashboard (Vite / Node)
+web/node_modules/
+web/dist/
+web/.vite/
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+
+# Environments & local secrets
+.env
+.env.*
