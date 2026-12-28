@@ -1,0 +1,50 @@
+version: 2
+
+project_name: bronze
+
+before:
+  hooks:
+    - go mod tidy
+
+builds:
+  - id: bronze
+    main: ./cmd/bronze
+    binary: bronze
+    env:
+      - CGO_ENABLED=0
+    goos:
+      - linux
+      - darwin
+    goarch:
+      - amd64
+      - arm64
+    flags:
+      - -trimpath
+    ldflags:
+      - -s -w
+      - -X github.com/living-metal/bronze/internal/buildinfo.Version={{ .Version }}
+      - -X github.com/living-metal/bronze/internal/buildinfo.Commit={{ .ShortCommit }}
+      - -X github.com/living-metal/bronze/internal/buildinfo.BuildDate={{ .Date }}
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: checksums.txt
+  algorithm: sha256
+
+changelog:
+  sort: asc
+  use: github
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+      - "^ci:"

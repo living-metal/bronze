@@ -31,3 +31,4 @@ yarn-debug.log*
 # Environments & local secrets
 .env
 .env.*
+!.env.example

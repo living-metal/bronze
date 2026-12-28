@@ -1,0 +1,4 @@
+title = "Bronze gitleaks configuration"
+
+[extend]
+useDefault = true
