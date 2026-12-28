@@ -1,0 +1,67 @@
+BINARY_NAME := bronze
+BIN_DIR := bin
+VERSION ?= dev
+COMMIT ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo "none")
+BUILD_DATE ?= $(shell date -u +"%Y-%m-%dT%H:%M:%SZ")
+LDFLAGS := -s -w \
+	-X github.com/living-metal/bronze/internal/buildinfo.Version=$(VERSION) \
+	-X github.com/living-metal/bronze/internal/buildinfo.Commit=$(COMMIT) \
+	-X github.com/living-metal/bronze/internal/buildinfo.BuildDate=$(BUILD_DATE)
+
+.PHONY: help build lint fmt fmt-check test test-race test-cover test-rls vulncheck gitleaks actionlint verify-pg-roles dev-up dev-down ci clean
+
+help: ## Show available make targets
+	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
+
+build: ## Build the single bronze Go binary (Node-free default)
+	@mkdir -p $(BIN_DIR)
+	go build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/$(BINARY_NAME) ./cmd/bronze
+
+lint: ## Run golangci-lint across the repository
+	golangci-lint run ./...
+
+fmt: ## Format Go files using golangci-lint configured formatters (gofmt + goimports)
+	golangci-lint fmt ./...
+
+fmt-check: ## Check Go formatting without modifying files
+	golangci-lint fmt --diff ./...
+
+test: ## Run Go unit tests
+	go test ./...
+
+test-race: ## Run Go tests with the race detector enabled
+	go test -race -count=1 ./...
+
+test-cover: ## Run Go tests with race detector and atomic coverage profile
+	go test -race -count=1 -coverprofile=coverage.out -covermode=atomic ./...
+	go tool cover -func=coverage.out
+
+test-rls: ## Run Postgres RLS and database integration tests as bronze_app
+	BRONZE_REQUIRE_DB_TESTS=1 \
+	BRONZE_TEST_MIGRATOR_DATABASE_URL=$${BRONZE_TEST_MIGRATOR_DATABASE_URL:-postgres://bronze_migrator:bronze_migrator_dev@127.0.0.1:5432/bronze?sslmode=disable} \
+	BRONZE_TEST_APP_DATABASE_URL=$${BRONZE_TEST_APP_DATABASE_URL:-postgres://bronze_app:bronze_app_dev@127.0.0.1:5432/bronze?sslmode=disable} \
+	go test -p 1 -race -count=1 -v ./... -run 'Test(RLS|Ingest|ZeroDrop|Ledger|Routing|Delivery)Integration'
+
+vulncheck: ## Scan Go packages and dependencies for known vulnerabilities
+	govulncheck ./...
+
+gitleaks: ## Run gitleaks secret scan across git history
+	gitleaks git --redact --verbose --config .gitleaks.toml
+
+actionlint: ## Lint GitHub Actions workflow files and shell scripts
+	actionlint
+	shellcheck scripts/*.sh
+
+verify-pg-roles: ## Verify PostgreSQL role separation invariants against local Postgres
+	./scripts/verify-pg-roles.sh
+
+dev-up: ## Start local PostgreSQL 16 via Docker Compose
+	docker compose up -d postgres
+
+dev-down: ## Stop local Docker Compose services
+	docker compose down
+
+ci: fmt-check lint test-race build ## Run the core local CI checks before opening a PR
+
+clean: ## Remove build and coverage artifacts
+	rm -rf $(BIN_DIR) $(BINARY_NAME) dist coverage.out coverage.html
