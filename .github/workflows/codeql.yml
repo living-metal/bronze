@@ -54,3 +54,33 @@ jobs:
         uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: "/language:${{ matrix.language }}"
+          output: sarif-results
+          # GitHub Code Scanning SARIF upload requires public visibility or GHAS.
+          # Run full analysis in private repos and enable upload automatically once public.
+          upload: ${{ github.event.repository.private == true && 'never' || 'always' }}
+          upload-database: ${{ github.event.repository.private != true }}
+
+      - name: Verify CodeQL SARIF results (private repo fallback)
+        if: github.event.repository.private == true
+        env:
+          SARIF_FILE: sarif-results/${{ matrix.language }}.sarif
+        run: |
+          python3 - <<'PY'
+          import json, os, sys
+
+          path = os.environ["SARIF_FILE"]
+          with open(path, "r", encoding="utf-8") as fh:
+              sarif = json.load(fh)
+
+          findings = []
+          for run in sarif.get("runs", []):
+              for res in run.get("results", []):
+                  findings.append((res.get("ruleId", "unknown"), res.get("message", {}).get("text", "")))
+
+          if findings:
+              for rule_id, msg in findings:
+                  print(f"::error::CodeQL finding [{rule_id}]: {msg}")
+              sys.exit(1)
+
+          print(f"CodeQL SARIF verified cleanly (0 findings): {path}")
+          PY

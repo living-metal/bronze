@@ -36,7 +36,7 @@ Keep every active CI check strict (no silent skips). Add the following jobs when
 Configure these in **Settings** on `github.com/living-metal/bronze`:
 
 - **Pull requests:** Disable merge commits; enable **Squash merging** (default commit title: *Pull request title*); enable **Automatically delete head branches**.
-- **Branch ruleset (`Protect main`):** Note that repository rulesets and CodeQL SARIF uploads on private repositories require GitHub Pro/Team/Advanced Security or public visibility. Once the repository is made public (or on a qualifying plan):
+- **Branch ruleset (`Protect main`):** Note that repository rulesets require GitHub Pro/Team or public visibility. (`codeql.yml` runs full Go analysis and checks SARIF locally while the repository is private, and automatically uploads SARIF to GitHub Code Scanning once public.) Once the repository is made public (or on a qualifying plan):
   - Require pull requests before merging (dismiss stale approvals if reviewers are added).
   - Require linear history and conversation resolution.
   - Block force pushes and branch deletions.

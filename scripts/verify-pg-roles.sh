@@ -16,8 +16,8 @@ psql_admin() {
 
 echo "Checking bronze_app role flags..."
 app_flags="$(psql_admin "SELECT rolsuper || ',' || rolbypassrls || ',' || rolcreatedb || ',' || rolcreaterole FROM pg_roles WHERE rolname = 'bronze_app';")"
-if [[ "${app_flags}" != "f,f,f,f" ]]; then
-  echo "ERROR: bronze_app has unexpected privileges: ${app_flags} (expected f,f,f,f)" >&2
+if [[ "${app_flags}" != "false,false,false,false" ]]; then
+  echo "ERROR: bronze_app has unexpected privileges: ${app_flags} (expected false,false,false,false)" >&2
   exit 1
 fi
 
