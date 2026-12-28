@@ -16,11 +16,11 @@ Bronze uses GitHub Actions for continuous verification, static security analysis
 ## Supply-chain controls
 
 1. **SHA-pinned actions:** Every `uses:` step references an immutable commit SHA with its version tag in a trailing comment. `.github/dependabot.yml` opens grouped weekly PRs to keep pinned SHAs current.
-2. **Checksum-verified CI binaries:** Tools installed outside Go (`actionlint`, `gitleaks`, and later `sqlc`) verify their release archive against a pinned SHA-256 digest before extraction.
+2. **Checksum-verified CI binaries:** Tools installed outside Go (`actionlint`, `gitleaks`, `mise` and later `sqlc`) verify their release archive against a pinned SHA-256 digest before extraction.
 3. **Open-source secret scanning:** `gitleaks` runs from the MIT-licensed release binary so secret scanning works cleanly on GitHub Organization repositories without requiring a commercial license key.
 4. **Build provenance attestations:** Tagged releases attach GitHub Artifact Attestations (SLSA provenance) to both release archives (`dist/bronze_*.tar.gz`, `dist/checksums.txt`) and the published `ghcr.io/living-metal/bronze` OCI image digest.
 5. **Minimal runtime container:** `Dockerfile` cross-compiles statically (`CGO_ENABLED=0`) on `$BUILDPLATFORM` and ships on `gcr.io/distroless/static-debian12:nonroot` as `nonroot:nonroot`.
-6. **Declarative local toolchain (`mise`):** `mise.toml` reads Go directly from `go.mod` (`idiomatic_version_file_enable_tools = ["go"]`), pins `GOTOOLCHAIN=local` and locks `golangci-lint`, `sqlc`, `gitleaks`, `actionlint` and `govulncheck` in a multi-platform `mise.lock` (SHA-256 checksums and provenance across macOS/Linux arm64/x64). `make tools` enforces `mise install --locked`, while CI keeps official `actions/setup-go` and SHA-pinned checks independently.
+6. **Declarative local toolchain (`mise`):** `mise.toml` reads Go from `go.mod`, sets `GOTOOLCHAIN=local` and pins six companion tools (`golangci-lint`, `sqlc`, `gitleaks`, `actionlint`, `shellcheck` and `govulncheck`). `mise.lock` records SHA-256 checksums for downloaded macOS and glibc Linux (`arm64`/`x64`) archives, with GitHub attestations where published (`actionlint` and `golangci-lint`), while `govulncheck` builds from its pinned Go module version. `Workflow & Script Lint` verifies `mise.lock` offline with `mise lock --check`, while Go CI jobs keep official `actions/setup-go` and SHA-pinned checks independent.
 
 ## Planned CI expansions as milestones land
 

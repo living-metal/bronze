@@ -10,7 +10,7 @@ The provider sent the sale twice. Billing returned HTTP 503 on the first attempt
 
 ## Quick start
 
-Bronze uses [mise](https://mise.jdx.dev/) (`mise.toml` + `mise.lock`) to pin Go (read directly from `go.mod`), `golangci-lint`, `sqlc`, `gitleaks`, `actionlint` and `govulncheck` across all Living Metal repositories. Contributors with an existing Go toolchain can also run `make` directly without installing `mise`.
+Bronze uses [mise](https://mise.jdx.dev/) (`mise.toml` + `mise.lock`) to pin Go (read directly from `go.mod`), `golangci-lint`, `sqlc`, `gitleaks`, `actionlint`, `shellcheck` and `govulncheck`. Contributors with Go and `golangci-lint` already installed can also run `make ci` directly without `mise`.
 
 ```sh
 # Trust the repo config and install the locked toolchain
@@ -19,18 +19,16 @@ make tools
 
 # Run local CI checks (format check, lint, race tests and build)
 mise exec -- make ci
-
-# Build and verify the CLI binary
-mise exec -- make build
 ./bin/bronze version
 
-# Start local PostgreSQL 16 with bronze_migrator / bronze_app roles (requires Docker)
+# Start local PostgreSQL 16 with bronze_migrator / bronze_app roles
+# Requires Docker and the PostgreSQL client (psql)
 make dev-up
-make verify-pg-roles
+PGPASSWORD=postgres_dev_password make verify-pg-roles
 mise exec -- make test-rls
 ```
 
-If you activate `mise` in your shell (`mise activate`), you can omit the `mise exec --` prefix and run `make ci` directly. Run `make help` to list all targets.
+If you activate `mise` in your shell (`mise activate`), you can omit `mise exec --` and run `make ci` directly. Run `make help` to list all targets.
 
 ## Documentation
 

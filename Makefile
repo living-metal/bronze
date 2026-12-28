@@ -61,8 +61,8 @@ actionlint: ## Lint GitHub Actions workflow files and shell scripts
 verify-pg-roles: ## Verify PostgreSQL role separation invariants against local Postgres
 	./scripts/verify-pg-roles.sh
 
-dev-up: ## Start local PostgreSQL 16 via Docker Compose
-	docker compose up -d postgres
+dev-up: ## Start local PostgreSQL 16 via Docker Compose and wait until healthy
+	docker compose up -d --wait postgres
 
 dev-down: ## Stop local Docker Compose services
 	docker compose down
