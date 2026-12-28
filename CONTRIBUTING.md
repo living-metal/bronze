@@ -61,11 +61,15 @@ Examples:
 
 ## Local verification
 
-Install the Go toolchain (`go` matching `go.mod`, `golangci-lint` v2.16.0, `govulncheck`, `gitleaks`, `actionlint`, `shellcheck`) and run:
+Install [mise](https://mise.jdx.dev/) once for all Living Metal repositories, then install the locked toolchain (`mise.toml` + `mise.lock`) and run local CI checks:
 
 ```sh
-make ci
+mise trust
+make tools
+mise exec -- make ci
 ```
+
+If you have `mise activate` configured in your shell (or have Go and the pinned tools installed directly), run `make ci` without `mise exec --`. After bumping a tool version in `go.mod` or `mise.toml`, regenerate the multi-platform lockfile with `make tools-lock` and commit `mise.lock`.
 
 To verify PostgreSQL role separation and database tests locally:
 
