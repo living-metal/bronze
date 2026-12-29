@@ -65,7 +65,7 @@ When rotating `BRONZE_ENCRYPTION_KEY`, bump `BRONZE_ENCRYPTION_KEY_VERSION` (for
 If receipts ever spill into `public.raw_events_default` for a month without a dedicated partition, run the transactional recovery function as `bronze_migrator`:
 
 ```sql
-SELECT public.split_raw_events_default_partition('2026-03-01'::timestamptz);
+SELECT public.split_raw_events_default_partition('2026-03-01 00:00:00+00'::timestamptz);
 ```
 
 This acquires an `ACCESS EXCLUSIVE` lock inside a single transaction, stages and moves matching rows out of `public.raw_events_default`, creates the monthly child partition, verifies exact row counts and restores `FORCE ROW LEVEL SECURITY` and append-only triggers on both partitions.

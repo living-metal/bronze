@@ -1016,7 +1016,21 @@ func TestRLSIntegration_AppendOnlyDedupAndRiverTx(t *testing.T) {
 		t.Fatalf("verify split_raw_events_default_partition result: %v", txErr)
 	}
 
-	// Verify append-only triggers and child FORCE RLS are still enforced on both partitions after split.
+	// Verify append-only triggers and child FORCE RLS catalog flags are still enforced on both partitions after split.
+	for _, partTable := range []string{"raw_events_default", "raw_events_y2020m01"} {
+		var rlsEnabled, rlsForced bool
+		if qErr := pools.migrator.QueryRow(ctx, `
+			SELECT c.relrowsecurity, c.relforcerowsecurity
+			FROM pg_class c
+			INNER JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = 'public' AND c.relname = $1
+		`, partTable).Scan(&rlsEnabled, &rlsForced); qErr != nil {
+			t.Fatalf("inspect RLS flags for %s after split: %v", partTable, qErr)
+		}
+		if !rlsEnabled || !rlsForced {
+			t.Fatalf("partition %s RLS flags after split = (enabled=%v, forced=%v), want (true, true)", partTable, rlsEnabled, rlsForced)
+		}
+	}
 	_, defaultAfterSplitErr := pools.migrator.Exec(ctx, "DELETE FROM public.raw_events_default")
 	assertPGErrorCode(t, defaultAfterSplitErr, "55000", "DELETE raw_events_default after split")
 	_, splitChildDelErr := pools.migrator.Exec(ctx, "DELETE FROM public.raw_events_y2020m01 WHERE id = $1", defaultRawID)
