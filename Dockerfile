@@ -10,6 +10,7 @@ COPY go.mod go.sum* ./
 RUN if [ -f go.sum ]; then go mod download; fi
 
 COPY cmd/ ./cmd/
+COPY db/ ./db/
 COPY internal/ ./internal/
 
 ARG TARGETOS=linux

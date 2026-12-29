@@ -8,7 +8,7 @@ LDFLAGS := -s -w \
 	-X github.com/living-metal/bronze/internal/buildinfo.Commit=$(COMMIT) \
 	-X github.com/living-metal/bronze/internal/buildinfo.BuildDate=$(BUILD_DATE)
 
-.PHONY: help tools tools-lock build lint fmt fmt-check test test-race test-cover test-rls vulncheck gitleaks actionlint verify-pg-roles dev-up dev-down ci clean
+.PHONY: help tools tools-lock build lint fmt fmt-check test test-race test-cover test-rls sqlc sqlc-check vulncheck gitleaks actionlint verify-pg-roles dev-up dev-down ci clean
 
 help: ## Show available make targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
@@ -48,6 +48,19 @@ test-rls: ## Run Postgres RLS and database integration tests as bronze_app
 	BRONZE_TEST_APP_DATABASE_URL=$${BRONZE_TEST_APP_DATABASE_URL:-postgres://bronze_app:bronze_app_dev@127.0.0.1:5432/bronze?sslmode=disable} \
 	go test -p 1 -race -count=1 -v ./... -run 'Test(RLS|Ingest|ZeroDrop|Ledger|Routing|Delivery)Integration'
 
+sqlc: ## Regenerate type-safe Go code from db/queries via sqlc
+	rm -f internal/db/sqlcgen/*.go
+	sqlc generate
+
+sqlc-check: ## Verify generated sqlc code matches db/migrations and db/queries
+	@set -eu; \
+	tmp="$$(mktemp -d)"; \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	cp sqlc.yaml "$$tmp/sqlc.yaml"; \
+	cp -R db "$$tmp/db"; \
+	(cd "$$tmp" && sqlc generate); \
+	diff -ruN internal/db/sqlcgen "$$tmp/internal/db/sqlcgen"
+
 vulncheck: ## Scan Go packages and dependencies for known vulnerabilities
 	govulncheck ./...
 
@@ -67,7 +80,7 @@ dev-up: ## Start local PostgreSQL 16 via Docker Compose and wait until healthy
 dev-down: ## Stop local Docker Compose services
 	docker compose down
 
-ci: fmt-check lint test-race build ## Run the core local CI checks before opening a PR
+ci: fmt-check lint sqlc-check test-race build ## Run the core local CI checks before opening a PR
 
 clean: ## Remove build and coverage artifacts
 	rm -rf $(BIN_DIR) $(BINARY_NAME) dist coverage.out coverage.html
