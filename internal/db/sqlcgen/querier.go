@@ -11,6 +11,7 @@ import (
 )
 
 type Querier interface {
+	CheckSourceForIngest(ctx context.Context, id uuid.UUID) (CheckSourceForIngestRow, error)
 	ClearSecondarySourceSecret(ctx context.Context, id uuid.UUID) (ClearSecondarySourceSecretRow, error)
 	CreateAPIKey(ctx context.Context, arg CreateAPIKeyParams) (CreateAPIKeyRow, error)
 	CreateSource(ctx context.Context, arg CreateSourceParams) (CreateSourceRow, error)
@@ -26,6 +27,7 @@ type Querier interface {
 	ListAPIKeys(ctx context.Context) ([]ListAPIKeysRow, error)
 	ListRawEvents(ctx context.Context, limit int32) ([]ListRawEventsRow, error)
 	ListSources(ctx context.Context) ([]ListSourcesRow, error)
+	LockTenantForIngest(ctx context.Context) (string, error)
 	RevokeAPIKey(ctx context.Context, id uuid.UUID) (RevokeAPIKeyRow, error)
 	RotateSourceSecrets(ctx context.Context, arg RotateSourceSecretsParams) (RotateSourceSecretsRow, error)
 }

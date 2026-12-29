@@ -13,6 +13,39 @@ import (
 	"github.com/google/uuid"
 )
 
+const checkSourceForIngest = `-- name: CheckSourceForIngest :one
+SELECT
+  s.status,
+  s.key_version,
+  s.secondary_key_version,
+  s.replay_window_seconds,
+  s.updated_at
+FROM public.sources s
+WHERE s.id = $1
+FOR SHARE OF s
+`
+
+type CheckSourceForIngestRow struct {
+	Status              string    `json:"status"`
+	KeyVersion          int32     `json:"key_version"`
+	SecondaryKeyVersion *int32    `json:"secondary_key_version"`
+	ReplayWindowSeconds int32     `json:"replay_window_seconds"`
+	UpdatedAt           time.Time `json:"updated_at"`
+}
+
+func (q *Queries) CheckSourceForIngest(ctx context.Context, id uuid.UUID) (CheckSourceForIngestRow, error) {
+	row := q.db.QueryRow(ctx, checkSourceForIngest, id)
+	var i CheckSourceForIngestRow
+	err := row.Scan(
+		&i.Status,
+		&i.KeyVersion,
+		&i.SecondaryKeyVersion,
+		&i.ReplayWindowSeconds,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const clearSecondarySourceSecret = `-- name: ClearSecondarySourceSecret :one
 UPDATE public.sources
 SET
@@ -269,6 +302,17 @@ func (q *Queries) ListSources(ctx context.Context) ([]ListSourcesRow, error) {
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockTenantForIngest = `-- name: LockTenantForIngest :one
+SELECT COALESCE(public.lock_tenant_for_ingest(), '')::text AS tenant_status
+`
+
+func (q *Queries) LockTenantForIngest(ctx context.Context) (string, error) {
+	row := q.db.QueryRow(ctx, lockTenantForIngest)
+	var tenant_status string
+	err := row.Scan(&tenant_status)
+	return tenant_status, err
 }
 
 const rotateSourceSecrets = `-- name: RotateSourceSecrets :one

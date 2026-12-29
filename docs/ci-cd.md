@@ -8,7 +8,7 @@ Bronze uses GitHub Actions for continuous verification, static security analysis
 
 | Workflow | File | Triggers | Purpose |
 | --- | --- | --- | --- |
-| **CI** | `.github/workflows/ci.yml` | Push to `main`, PR to `main`, manual | Lint, format, race tests, coverage, `go.mod` tidiness, `govulncheck`, `sqlc` drift check, PostgreSQL 16 role/RLS tests, `actionlint` + `shellcheck` + `mise lock --check`, `gitleaks`, multi-arch Docker build check |
+| **CI** | `.github/workflows/ci.yml` | Push to `main`, PR to `main`, manual | Lint, format, race tests, coverage, `go.mod` tidiness, `govulncheck`, `sqlc` and `OpenAPI` drift checks, PostgreSQL 16 role/RLS/ingest/zero-drop tests, `actionlint` + `shellcheck` + `mise lock --check`, `gitleaks`, multi-arch Docker build check |
 | **PR Conventions** | `.github/workflows/pr-conventions.yml` | PR opened/edited/synced/reopened | Enforces Conventional Commit PR titles and lowercase `<type>/<slug>` branch names |
 | **CodeQL** | `.github/workflows/codeql.yml` | Push to `main`, PR to `main`, weekly Monday 06:00 UTC, manual | Static security analysis for Go (expand to `javascript-typescript` when `web/` lands) |
 | **Release** | `.github/workflows/release.yml` | Semver tags `v*.*.*`, manual dry-run | Tests, GoReleaser cross-platform binaries + SHA-256 checksums, multi-arch `ghcr.io/living-metal/bronze` OCI image and SLSA build provenance attestations |
@@ -28,7 +28,6 @@ Keep every active CI check strict (no silent skips). Add the following jobs when
 
 | Milestone | Add to `ci.yml` and `Makefile` | Trigger condition |
 | --- | --- | --- |
-| `v0.1.0` (HTTP API) | `openapi` drift check (`go run ./cmd/bronze openapi --out ...` + `diff -u api/openapi.json`) | When Huma routes and `api/openapi.json` are introduced |
 | `v0.5.0` (Operator UI) | Web lint, typecheck and build job (`web/`), `embed_ui` Go build check, and `javascript-typescript` in `codeql.yml` | When `web/` is scaffolded |
 
 ## Recommended GitHub repository settings

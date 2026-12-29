@@ -73,13 +73,15 @@ func (s Secret) MarshalJSON() ([]byte, error) {
 
 // Config holds validated runtime configuration for bronze commands.
 type Config struct {
-	HTTPAddr           string
-	ReadHeaderTimeout  time.Duration
-	ReadTimeout        time.Duration
-	WriteTimeout       time.Duration
-	IdleTimeout        time.Duration
-	ShutdownTimeout    time.Duration
-	MaxIngestBodyBytes int64
+	HTTPAddr            string
+	ReadHeaderTimeout   time.Duration
+	ReadTimeout         time.Duration
+	WriteTimeout        time.Duration
+	IdleTimeout         time.Duration
+	ShutdownTimeout     time.Duration
+	MaxIngestBodyBytes  int64
+	MaxConcurrentIngest int
+	IngestTimeout       time.Duration
 
 	LogLevel  string
 	LogFormat string
@@ -90,15 +92,18 @@ type Config struct {
 	DBMaxConns          int32
 	DBMinConns          int32
 
-	RiverSchema   string
-	RiverPollOnly bool
+	RiverSchema         string
+	RiverPollOnly       bool
+	WorkerMaxWorkers    int
+	WorkerFetchCooldown time.Duration
+	WorkerJobTimeout    time.Duration
+	WorkerRescueAfter   time.Duration
 
-	EncryptionKey         Secret
-	EncryptionKeyVersion  int32
-	SourceCacheTTL        time.Duration
-	SourceRefreshCooldown time.Duration
-
-	RedisURL Secret
+	EncryptionKey          Secret
+	EncryptionKeyVersion   int32
+	PreviousEncryptionKeys Secret
+	SourceCacheTTL         time.Duration
+	SourceRefreshCooldown  time.Duration
 }
 
 // Defaults returns a Config populated with safe local-development defaults.
@@ -111,6 +116,8 @@ func Defaults() Config {
 		IdleTimeout:           60 * time.Second,
 		ShutdownTimeout:       15 * time.Second,
 		MaxIngestBodyBytes:    1 << 20, // 1 MiB
+		MaxConcurrentIngest:   128,
+		IngestTimeout:         5 * time.Second,
 		LogLevel:              "info",
 		LogFormat:             "json",
 		DBSimpleProtocol:      false,
@@ -118,6 +125,10 @@ func Defaults() Config {
 		DBMinConns:            2,
 		RiverSchema:           "river",
 		RiverPollOnly:         false,
+		WorkerMaxWorkers:      200,
+		WorkerFetchCooldown:   20 * time.Millisecond,
+		WorkerJobTimeout:      1 * time.Minute,
+		WorkerRescueAfter:     5 * time.Minute,
 		EncryptionKeyVersion:  1,
 		SourceCacheTTL:        60 * time.Second,
 		SourceRefreshCooldown: 5 * time.Second,
@@ -154,8 +165,8 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	if v, ok := lookupNonEmpty(lookup, "BRONZE_ENCRYPTION_KEY"); ok {
 		cfg.EncryptionKey = Secret(v)
 	}
-	if v, ok := lookupNonEmpty(lookup, "BRONZE_REDIS_URL"); ok {
-		cfg.RedisURL = Secret(v)
+	if v, ok := lookupNonEmpty(lookup, "BRONZE_PREVIOUS_ENCRYPTION_KEYS"); ok {
+		cfg.PreviousEncryptionKeys = Secret(v)
 	}
 
 	var err error
@@ -177,6 +188,12 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	if cfg.MaxIngestBodyBytes, err = parseInt64Env(lookup, "BRONZE_MAX_INGEST_BODY_BYTES", cfg.MaxIngestBodyBytes); err != nil {
 		return Config{}, err
 	}
+	if cfg.MaxConcurrentIngest, err = parseIntEnv(lookup, "BRONZE_MAX_CONCURRENT_INGEST", cfg.MaxConcurrentIngest); err != nil {
+		return Config{}, err
+	}
+	if cfg.WorkerMaxWorkers, err = parseIntEnv(lookup, "BRONZE_WORKER_MAX_WORKERS", cfg.WorkerMaxWorkers); err != nil {
+		return Config{}, err
+	}
 	if cfg.ReadHeaderTimeout, err = parseDurationEnv(lookup, "BRONZE_HTTP_READ_HEADER_TIMEOUT", cfg.ReadHeaderTimeout); err != nil {
 		return Config{}, err
 	}
@@ -190,6 +207,18 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.ShutdownTimeout, err = parseDurationEnv(lookup, "BRONZE_SHUTDOWN_TIMEOUT", cfg.ShutdownTimeout); err != nil {
+		return Config{}, err
+	}
+	if cfg.IngestTimeout, err = parseDurationEnv(lookup, "BRONZE_INGEST_TIMEOUT", cfg.IngestTimeout); err != nil {
+		return Config{}, err
+	}
+	if cfg.WorkerFetchCooldown, err = parseDurationEnv(lookup, "BRONZE_WORKER_FETCH_COOLDOWN", cfg.WorkerFetchCooldown); err != nil {
+		return Config{}, err
+	}
+	if cfg.WorkerJobTimeout, err = parseDurationEnv(lookup, "BRONZE_WORKER_JOB_TIMEOUT", cfg.WorkerJobTimeout); err != nil {
+		return Config{}, err
+	}
+	if cfg.WorkerRescueAfter, err = parseDurationEnv(lookup, "BRONZE_WORKER_RESCUE_AFTER", cfg.WorkerRescueAfter); err != nil {
 		return Config{}, err
 	}
 	if cfg.SourceCacheTTL, err = parseDurationEnv(lookup, "BRONZE_SOURCE_CACHE_TTL", cfg.SourceCacheTTL); err != nil {
@@ -216,6 +245,12 @@ func (c Config) Validate() error {
 	if c.MaxIngestBodyBytes <= 0 {
 		return errors.New("BRONZE_MAX_INGEST_BODY_BYTES must be positive")
 	}
+	if c.MaxConcurrentIngest <= 0 {
+		return errors.New("BRONZE_MAX_CONCURRENT_INGEST must be positive")
+	}
+	if c.IngestTimeout <= 0 {
+		return errors.New("BRONZE_INGEST_TIMEOUT must be positive")
+	}
 	switch strings.ToLower(c.LogLevel) {
 	case "debug", "info", "warn", "error":
 	default:
@@ -234,6 +269,18 @@ func (c Config) Validate() error {
 	}
 	if !postgresIdentifierPattern.MatchString(c.RiverSchema) {
 		return fmt.Errorf("invalid BRONZE_RIVER_SCHEMA %q: must match ^[a-z_][a-z0-9_]*$", c.RiverSchema)
+	}
+	if c.WorkerMaxWorkers <= 0 {
+		return errors.New("BRONZE_WORKER_MAX_WORKERS must be positive")
+	}
+	if c.WorkerFetchCooldown <= 0 {
+		return errors.New("BRONZE_WORKER_FETCH_COOLDOWN must be positive")
+	}
+	if c.WorkerJobTimeout <= 0 {
+		return errors.New("BRONZE_WORKER_JOB_TIMEOUT must be positive")
+	}
+	if c.WorkerRescueAfter <= c.WorkerJobTimeout {
+		return errors.New("BRONZE_WORKER_RESCUE_AFTER must be greater than BRONZE_WORKER_JOB_TIMEOUT")
 	}
 	if c.EncryptionKeyVersion <= 0 {
 		return errors.New("BRONZE_ENCRYPTION_KEY_VERSION must be positive")
@@ -267,6 +314,18 @@ func parseBoolEnv(lookup func(string) (string, bool), key string, fallback bool)
 	parsed, err := strconv.ParseBool(v)
 	if err != nil {
 		return false, fmt.Errorf("invalid boolean for %s: %w", key, err)
+	}
+	return parsed, nil
+}
+
+func parseIntEnv(lookup func(string) (string, bool), key string, fallback int) (int, error) {
+	v, ok := lookupNonEmpty(lookup, key)
+	if !ok {
+		return fallback, nil
+	}
+	parsed, err := strconv.Atoi(v)
+	if err != nil {
+		return 0, fmt.Errorf("invalid int for %s: %w", key, err)
 	}
 	return parsed, nil
 }

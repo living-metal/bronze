@@ -52,6 +52,22 @@ type RawEventDedup struct {
 	ReceivedAt      time.Time `json:"received_at"`
 }
 
+type RawEventsDefault struct {
+	ID                uuid.UUID       `json:"id"`
+	CreatedAt         time.Time       `json:"created_at"`
+	TenantID          uuid.UUID       `json:"tenant_id"`
+	Environment       string          `json:"environment"`
+	SourceID          uuid.UUID       `json:"source_id"`
+	ExternalEventID   string          `json:"external_event_id"`
+	Provider          string          `json:"provider"`
+	ProviderEventType string          `json:"provider_event_type"`
+	Headers           json.RawMessage `json:"headers"`
+	Payload           []byte          `json:"payload"`
+	PayloadSha256     []byte          `json:"payload_sha256"`
+	ContentType       string          `json:"content_type"`
+	RequestID         string          `json:"request_id"`
+}
+
 type Source struct {
 	ID                        uuid.UUID       `json:"id"`
 	TenantID                  uuid.UUID       `json:"tenant_id"`

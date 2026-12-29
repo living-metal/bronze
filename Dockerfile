@@ -38,4 +38,4 @@ COPY --from=builder /out/bronze /usr/local/bin/bronze
 
 USER nonroot:nonroot
 ENTRYPOINT ["/usr/local/bin/bronze"]
-CMD ["version"]
+CMD ["serve"]

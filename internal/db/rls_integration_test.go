@@ -1,11 +1,13 @@
 package db_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
+	"sync"
 	"testing"
 	"time"
 
@@ -13,18 +15,13 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 
 	"github.com/living-metal/bronze/db/migrations"
 	"github.com/living-metal/bronze/internal/config"
 	"github.com/living-metal/bronze/internal/db"
 	"github.com/living-metal/bronze/internal/db/sqlcgen"
+	"github.com/living-metal/bronze/internal/queue"
 )
-
-type testRiverJobArgs struct{}
-
-func (testRiverJobArgs) Kind() string { return "bronze_test_noop" }
 
 type testPools struct {
 	migrator *pgxpool.Pool
@@ -56,11 +53,8 @@ func setupIntegrationPools(t *testing.T) testPools {
 	}
 	t.Cleanup(migratorPool.Close)
 
-	if migrateErr := db.MigrateUp(ctx, migratorPool, db.MigrateOptions{
-		MigrationsFS: migrations.FS,
-		RiverSchema:  db.DefaultRiverSchema,
-	}); migrateErr != nil {
-		t.Fatalf("MigrateUp() error = %v", migrateErr)
+	if roleErr := db.VerifyMigratorRole(ctx, migratorPool); roleErr != nil {
+		t.Fatalf("VerifyMigratorRole() error = %v", roleErr)
 	}
 
 	appPool, err := db.NewPool(ctx, db.PoolConfig{
@@ -73,20 +67,20 @@ func setupIntegrationPools(t *testing.T) testPools {
 	}
 	t.Cleanup(appPool.Close)
 
-	// Verify tests actually execute under non-superuser, NOBYPASSRLS bronze_app.
-	var (
-		roleName  string
-		bypassRLS bool
-		superUser bool
-	)
-	if roleErr := appPool.QueryRow(
-		ctx,
-		"SELECT current_user, rolbypassrls, rolsuper FROM pg_roles WHERE rolname = current_user",
-	).Scan(&roleName, &bypassRLS, &superUser); roleErr != nil {
-		t.Fatalf("inspect app role: %v", roleErr)
+	// Verify tests actually execute under non-superuser, NOBYPASSRLS bronze_app
+	// and that BOTH connections target the same disposable *_test database BEFORE migrating.
+	if roleErr := db.VerifyAppRole(ctx, appPool); roleErr != nil {
+		t.Fatalf("VerifyAppRole() error = %v", roleErr)
 	}
-	if roleName != "bronze_app" || bypassRLS || superUser {
-		t.Fatalf("RLS tests must run as bronze_app (NOBYPASSRLS, NOSUPERUSER); got role=%q bypassrls=%v superuser=%v", roleName, bypassRLS, superUser)
+	if dbErr := db.VerifyDisposableTestDB(ctx, migratorPool, appPool); dbErr != nil {
+		t.Fatalf("VerifyDisposableTestDB() error = %v", dbErr)
+	}
+
+	if migrateErr := db.MigrateUp(ctx, migratorPool, db.MigrateOptions{
+		MigrationsFS: migrations.FS,
+		RiverSchema:  db.DefaultRiverSchema,
+	}); migrateErr != nil {
+		t.Fatalf("MigrateUp() error = %v", migrateErr)
 	}
 
 	return testPools{
@@ -191,9 +185,207 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 	pools := setupIntegrationPools(t)
 	ctx := t.Context()
 
-	// Verify Down -> Up round-trip works cleanly under bronze_migrator.
+	// 1. Verify runtime readiness succeeds when migrated, fails for non-app roles,
+	// and fails when INSERT privilege is revoked even while SELECT remains granted.
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err != nil {
+		t.Fatalf("VerifyRuntimeReadiness(bronze_app) error = %v", err)
+	}
+	if err := db.VerifyRuntimeReadiness(ctx, pools.migrator, db.DefaultRiverSchema); err == nil {
+		t.Fatal("VerifyRuntimeReadiness(bronze_migrator) succeeded, want role error")
+	}
+
+	if _, revokeErr := pools.migrator.Exec(ctx, "REVOKE INSERT ON TABLE public.raw_events FROM bronze_app"); revokeErr != nil {
+		t.Fatalf("REVOKE INSERT on raw_events: %v", revokeErr)
+	}
+	t.Cleanup(func() {
+		if _, restoreErr := pools.migrator.Exec(context.WithoutCancel(ctx), "GRANT SELECT, INSERT ON TABLE public.raw_events TO bronze_app"); restoreErr != nil {
+			t.Logf("cleanup restore INSERT on raw_events: %v", restoreErr)
+		}
+	})
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err == nil {
+		t.Fatal("VerifyRuntimeReadiness() succeeded with revoked INSERT privilege on public.raw_events, want error")
+	}
+	if _, grantErr := pools.migrator.Exec(ctx, "GRANT INSERT ON TABLE public.raw_events TO bronze_app"); grantErr != nil {
+		t.Fatalf("restore INSERT on raw_events: %v", grantErr)
+	}
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err != nil {
+		t.Fatalf("VerifyRuntimeReadiness() after restoring INSERT error = %v", err)
+	}
+
+	// Verify readiness also fails when River UPDATE or sequence USAGE privileges are revoked.
+	if _, revokeErr := pools.migrator.Exec(ctx, "REVOKE UPDATE ON TABLE river.river_job FROM bronze_app"); revokeErr != nil {
+		t.Fatalf("REVOKE UPDATE on river.river_job: %v", revokeErr)
+	}
+	t.Cleanup(func() {
+		if _, restoreErr := pools.migrator.Exec(context.WithoutCancel(ctx), "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE river.river_job TO bronze_app"); restoreErr != nil {
+			t.Logf("cleanup restore river.river_job grants: %v", restoreErr)
+		}
+	})
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err == nil {
+		t.Fatal("VerifyRuntimeReadiness() succeeded with revoked UPDATE on river.river_job, want error")
+	}
+	if _, grantErr := pools.migrator.Exec(ctx, "GRANT UPDATE ON TABLE river.river_job TO bronze_app"); grantErr != nil {
+		t.Fatalf("restore UPDATE on river.river_job: %v", grantErr)
+	}
+
+	if _, revokeErr := pools.migrator.Exec(ctx, "REVOKE USAGE ON SEQUENCE river.river_job_id_seq FROM bronze_app"); revokeErr != nil {
+		t.Fatalf("REVOKE USAGE on river.river_job_id_seq: %v", revokeErr)
+	}
+	t.Cleanup(func() {
+		if _, restoreErr := pools.migrator.Exec(context.WithoutCancel(ctx), "GRANT USAGE, SELECT ON SEQUENCE river.river_job_id_seq TO bronze_app"); restoreErr != nil {
+			t.Logf("cleanup restore river.river_job_id_seq grants: %v", restoreErr)
+		}
+	})
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err == nil {
+		t.Fatal("VerifyRuntimeReadiness() succeeded with revoked USAGE on river.river_job_id_seq, want error")
+	}
+	if _, grantErr := pools.migrator.Exec(ctx, "GRANT USAGE, SELECT ON SEQUENCE river.river_job_id_seq TO bronze_app"); grantErr != nil {
+		t.Fatalf("restore USAGE on river.river_job_id_seq: %v", grantErr)
+	}
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err != nil {
+		t.Fatalf("VerifyRuntimeReadiness() after restoring River grants error = %v", err)
+	}
+
+	// 2. Concurrent rollbacks from migration 2 must serialize cleanly via advisory lock:
+	// exactly one rolls back 2->1 and the second refuses rolling back 1->0 without AllowDestructive.
+	var (
+		wg      sync.WaitGroup
+		errCh   = make(chan error, 2)
+		startCh = make(chan struct{})
+	)
+	wg.Add(2)
+	for range 2 {
+		go func() {
+			defer wg.Done()
+			<-startCh
+			errCh <- db.MigrateDown(ctx, pools.migrator, migrations.FS)
+		}()
+	}
+	close(startCh)
+	wg.Wait()
+	close(errCh)
+
+	var okCount, refusedCount int
+	for downErr := range errCh {
+		switch {
+		case downErr == nil:
+			okCount++
+		case errors.Is(downErr, db.ErrDestructiveRollbackRefused):
+			refusedCount++
+		default:
+			t.Fatalf("unexpected concurrent MigrateDown error: %v", downErr)
+		}
+	}
+	if okCount != 1 || refusedCount != 1 {
+		t.Fatalf("concurrent MigrateDown outcomes = (ok=%d, refused=%d), want (1, 1)", okCount, refusedCount)
+	}
+
+	// 3. Populated multi-tenant upgrade (1 -> 2) and downgrade (2 -> 1) MUST preserve 100% of receipts.
+	migTenantA := mustNewID(t)
+	migTenantB := mustNewID(t)
+	provisionTenant(ctx, t, pools.migrator, migTenantA, "mig-a-"+migTenantA.String()[24:])
+	provisionTenant(ctx, t, pools.migrator, migTenantB, "mig-b-"+migTenantB.String()[24:])
+	srcA, _, _ := seedTenantEnvResources(ctx, t, pools.app, migTenantA, db.EnvLive, "miga")
+	srcB, _, _ := seedTenantEnvResources(ctx, t, pools.app, migTenantB, db.EnvSandbox, "migb")
+
+	type seededReceipt struct {
+		tc      db.TenantContext
+		source  uuid.UUID
+		rawID   uuid.UUID
+		extID   string
+		ts      time.Time
+		payload []byte
+	}
+	receipts := []seededReceipt{
+		{
+			tc:      db.TenantContext{TenantID: migTenantA, Environment: db.EnvLive},
+			source:  srcA,
+			rawID:   mustNewID(t),
+			extID:   "evt_mig_preserve_a1",
+			ts:      time.Date(2026, time.January, 10, 8, 0, 0, 0, time.UTC),
+			payload: []byte(`{"id":"evt_mig_preserve_a1","amount_minor":2450,"currency":"USD"}`),
+		},
+		{
+			tc:      db.TenantContext{TenantID: migTenantB, Environment: db.EnvSandbox},
+			source:  srcB,
+			rawID:   mustNewID(t),
+			extID:   "evt_mig_preserve_b1",
+			ts:      time.Date(2026, time.February, 14, 16, 30, 0, 0, time.UTC),
+			payload: []byte(`{"id":"evt_mig_preserve_b1","amount_minor":500,"currency":"USD"}`),
+		},
+	}
+	for _, r := range receipts {
+		if txErr := db.WithTenantTx(ctx, pools.app, r.tc, func(txCtx context.Context, tx pgx.Tx) error {
+			q := sqlcgen.New(tx)
+			if _, err := q.InsertRawEventDedup(txCtx, sqlcgen.InsertRawEventDedupParams{
+				TenantID:        r.tc.TenantID,
+				Environment:     string(r.tc.Environment),
+				SourceID:        r.source,
+				ExternalEventID: r.extID,
+				RawEventID:      r.rawID,
+			}); err != nil {
+				return err
+			}
+			_, err := q.InsertRawEvent(txCtx, sqlcgen.InsertRawEventParams{
+				ID:                r.rawID,
+				CreatedAt:         r.ts,
+				TenantID:          r.tc.TenantID,
+				Environment:       string(r.tc.Environment),
+				SourceID:          r.source,
+				ExternalEventID:   r.extID,
+				Provider:          "stripe",
+				ProviderEventType: "charge.succeeded",
+				Headers:           []byte(`{}`),
+				Payload:           r.payload,
+				PayloadSha256:     syntheticSHA256(string(r.payload)),
+				ContentType:       "application/json",
+				RequestID:         "01950000-0000-7000-8000-000000000001",
+			})
+			return err
+		}); txErr != nil {
+			t.Fatalf("seed pre-migration receipt %s failed: %v", r.extID, txErr)
+		}
+	}
+
+	assertReceiptsPreserved := func(stage string) {
+		t.Helper()
+		for _, r := range receipts {
+			if txErr := db.WithTenantTx(ctx, pools.app, r.tc, func(txCtx context.Context, tx pgx.Tx) error {
+				got, err := sqlcgen.New(tx).GetRawEventByID(txCtx, r.rawID)
+				if err != nil {
+					return fmt.Errorf("%s: missing receipt %s: %w", stage, r.extID, err)
+				}
+				if !bytes.Equal(got.Payload, r.payload) {
+					return fmt.Errorf("%s: receipt %s payload mismatch", stage, r.extID)
+				}
+				return nil
+			}); txErr != nil {
+				t.Fatal(txErr)
+			}
+		}
+	}
+
+	// Upgrade populated schema 1 -> 2 and verify all multi-tenant receipts survive into monthly partitions.
+	if err := db.MigrateUp(ctx, pools.migrator, db.MigrateOptions{
+		MigrationsFS: migrations.FS,
+		RiverSchema:  db.DefaultRiverSchema,
+	}); err != nil {
+		t.Fatalf("MigrateUp(populated 1->2) error = %v", err)
+	}
+	assertReceiptsPreserved("after populated upgrade 1->2")
+
+	// Downgrade populated schema 2 -> 1 and verify all multi-tenant receipts survive unpartitioned.
 	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
-		t.Fatalf("MigrateDown() error = %v", err)
+		t.Fatalf("MigrateDown(populated 2->1) error = %v", err)
+	}
+	assertReceiptsPreserved("after populated downgrade 2->1")
+
+	// 4. Explicitly opt in to destructive rollback of migration 1, verify readiness fails closed, then MigrateUp.
+	if err := db.MigrateDownWithOptions(ctx, pools.migrator, migrations.FS, db.MigrateDownOptions{AllowDestructive: true}); err != nil {
+		t.Fatalf("MigrateDownWithOptions(1->0 AllowDestructive) error = %v", err)
+	}
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err == nil {
+		t.Fatal("VerifyRuntimeReadiness() succeeded on empty schema after migration 1 rollback, want error")
 	}
 	if err := db.MigrateUp(ctx, pools.migrator, db.MigrateOptions{
 		MigrationsFS: migrations.FS,
@@ -201,8 +393,11 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("MigrateUp() after down error = %v", err)
 	}
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err != nil {
+		t.Fatalf("VerifyRuntimeReadiness() after re-migrate error = %v", err)
+	}
 
-	tables := []string{"tenants", "api_keys", "sources", "raw_event_dedup", "raw_events"}
+	tables := []string{"tenants", "api_keys", "sources", "raw_event_dedup", "raw_events", "raw_events_default"}
 	for _, table := range tables {
 		var rlsEnabled, rlsForced bool
 		if err := pools.migrator.QueryRow(ctx, `
@@ -216,6 +411,41 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		if !rlsEnabled || !rlsForced {
 			t.Fatalf("table %s RLS flags = (enabled=%v, forced=%v), want (true, true)", table, rlsEnabled, rlsForced)
 		}
+	}
+
+	// Verify public.raw_events is range-partitioned with >= 14 partitions (default + current + 12 months ahead)
+	// and that EVERY child partition has ENABLE + FORCE ROW LEVEL SECURITY enabled.
+	var relKind string
+	if err := pools.migrator.QueryRow(ctx, `
+		SELECT c.relkind::text
+		FROM pg_class c
+		INNER JOIN pg_namespace n ON n.oid = c.relnamespace
+		WHERE n.nspname = 'public' AND c.relname = 'raw_events'
+	`).Scan(&relKind); err != nil {
+		t.Fatalf("inspect raw_events relkind: %v", err)
+	}
+	if relKind != "p" {
+		t.Fatalf("raw_events relkind = %q, want 'p' (partitioned table)", relKind)
+	}
+
+	var childCount, unforcedChildCount int
+	if err := pools.migrator.QueryRow(ctx, `
+		SELECT
+		  count(*),
+		  count(*) FILTER (WHERE NOT (c.relrowsecurity AND c.relforcerowsecurity))
+		FROM pg_inherits i
+		INNER JOIN pg_class p ON p.oid = i.inhparent
+		INNER JOIN pg_class c ON c.oid = i.inhrelid
+		INNER JOIN pg_namespace n ON n.oid = p.relnamespace
+		WHERE n.nspname = 'public' AND p.relname = 'raw_events'
+	`).Scan(&childCount, &unforcedChildCount); err != nil {
+		t.Fatalf("inspect raw_events child partitions: %v", err)
+	}
+	if childCount < 14 {
+		t.Fatalf("raw_events child partition count = %d, want >= 14 (default + current + 12 future months)", childCount)
+	}
+	if unforcedChildCount != 0 {
+		t.Fatalf("raw_events child partitions missing FORCE ROW LEVEL SECURITY = %d, want 0", unforcedChildCount)
 	}
 
 	// Verify River schema tables are isolated from tenant RLS.
@@ -496,11 +726,9 @@ func TestRLSIntegration_AppendOnlyDedupAndRiverTx(t *testing.T) {
 	sourceID, _, _ := seedTenantEnvResources(ctx, t, pools.app, tenantID, db.EnvLive, "dddd")
 	tc := db.TenantContext{TenantID: tenantID, Environment: db.EnvLive}
 
-	riverClient, err := river.NewClient(riverpgxv5.New(pools.app), &river.Config{
-		Schema: db.DefaultRiverSchema,
-	})
+	riverClient, err := queue.NewInsertOnlyClient(pools.app, queue.Config{Schema: db.DefaultRiverSchema})
 	if err != nil {
-		t.Fatalf("river.NewClient() error = %v", err)
+		t.Fatalf("NewInsertOnlyClient() error = %v", err)
 	}
 
 	rawID := mustNewID(t)
@@ -538,7 +766,7 @@ func TestRLSIntegration_AppendOnlyDedupAndRiverTx(t *testing.T) {
 			return fmt.Errorf("raw_event insert: %w", rawErr)
 		}
 
-		if _, jobErr := riverClient.InsertTx(txCtx, tx, testRiverJobArgs{}, nil); jobErr != nil {
+		if _, jobErr := riverClient.InsertTx(txCtx, tx, queue.NoopJobArgs{}, nil); jobErr != nil {
 			return fmt.Errorf("river InsertTx: %w", jobErr)
 		}
 		return nil
@@ -582,7 +810,7 @@ func TestRLSIntegration_AppendOnlyDedupAndRiverTx(t *testing.T) {
 		}); rawErr != nil {
 			return rawErr
 		}
-		if _, jobErr := riverClient.InsertTx(txCtx, tx, testRiverJobArgs{}, nil); jobErr != nil {
+		if _, jobErr := riverClient.InsertTx(txCtx, tx, queue.NoopJobArgs{}, nil); jobErr != nil {
 			return jobErr
 		}
 		return rollbackSentinel
@@ -653,6 +881,162 @@ func TestRLSIntegration_AppendOnlyDedupAndRiverTx(t *testing.T) {
 
 	_, ownerTruncateErr := pools.migrator.Exec(ctx, "TRUNCATE public.raw_events CASCADE")
 	assertPGErrorCode(t, ownerTruncateErr, "55000", "TRUNCATE raw_events as bronze_migrator (append-only trigger)")
+
+	// 5. Partition routing, child-partition direct-access denial for bronze_app and
+	// child-partition append-only enforcement for bronze_migrator.
+	var monthlyPart string
+	if err := pools.migrator.QueryRow(ctx, "SELECT public.ensure_raw_events_partition($1)", time.Date(2026, time.March, 1, 0, 0, 0, 0, time.UTC)).Scan(&monthlyPart); err != nil {
+		t.Fatalf("ensure_raw_events_partition(2026-03) error = %v", err)
+	}
+	if monthlyPart != "raw_events_y2026m03" {
+		t.Fatalf("ensure_raw_events_partition(2026-03) = %q, want raw_events_y2026m03", monthlyPart)
+	}
+
+	marchRawID := mustNewID(t)
+	defaultRawID := mustNewID(t)
+	if txErr := db.WithTenantTx(ctx, pools.app, tc, func(txCtx context.Context, tx pgx.Tx) error {
+		q := sqlcgen.New(tx)
+		if _, err := q.InsertRawEvent(txCtx, sqlcgen.InsertRawEventParams{
+			ID:                marchRawID,
+			CreatedAt:         time.Date(2026, time.March, 15, 12, 0, 0, 0, time.UTC),
+			TenantID:          tenantID,
+			Environment:       string(db.EnvLive),
+			SourceID:          sourceID,
+			ExternalEventID:   "evt_part_march_001",
+			Provider:          "stripe",
+			ProviderEventType: "charge.succeeded",
+			Headers:           []byte(`{}`),
+			Payload:           payload,
+			PayloadSha256:     syntheticSHA256(string(payload)),
+			ContentType:       "application/json",
+			RequestID:         "req-part-march",
+		}); err != nil {
+			return fmt.Errorf("insert march partitioned row: %w", err)
+		}
+		if _, err := q.InsertRawEvent(txCtx, sqlcgen.InsertRawEventParams{
+			ID:                defaultRawID,
+			CreatedAt:         time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC),
+			TenantID:          tenantID,
+			Environment:       string(db.EnvLive),
+			SourceID:          sourceID,
+			ExternalEventID:   "evt_part_default_001",
+			Provider:          "stripe",
+			ProviderEventType: "charge.succeeded",
+			Headers:           []byte(`{}`),
+			Payload:           payload,
+			PayloadSha256:     syntheticSHA256(string(payload)),
+			ContentType:       "application/json",
+			RequestID:         "req-part-default",
+		}); err != nil {
+			return fmt.Errorf("insert default partitioned row: %w", err)
+		}
+		return nil
+	}); txErr != nil {
+		t.Fatalf("partitioned inserts failed: %v", txErr)
+	}
+
+	// Verify rows landed in the expected physical child partitions via tableoid under parent RLS.
+	if txErr := db.WithTenantTx(ctx, pools.app, tc, func(txCtx context.Context, tx pgx.Tx) error {
+		var marchPart, defaultPart string
+		if qErr := tx.QueryRow(txCtx, "SELECT tableoid::regclass::text FROM public.raw_events WHERE id = $1", marchRawID).Scan(&marchPart); qErr != nil {
+			return fmt.Errorf("inspect tableoid for marchRawID: %w", qErr)
+		}
+		if marchPart != "raw_events_y2026m03" && marchPart != "public.raw_events_y2026m03" {
+			return fmt.Errorf("marchRawID landed in partition %q, want raw_events_y2026m03", marchPart)
+		}
+		if qErr := tx.QueryRow(txCtx, "SELECT tableoid::regclass::text FROM public.raw_events WHERE id = $1", defaultRawID).Scan(&defaultPart); qErr != nil {
+			return fmt.Errorf("inspect tableoid for defaultRawID: %w", qErr)
+		}
+		if defaultPart != "raw_events_default" && defaultPart != "public.raw_events_default" {
+			return fmt.Errorf("defaultRawID landed in partition %q, want raw_events_default", defaultPart)
+		}
+		return nil
+	}); txErr != nil {
+		t.Fatalf("verify partition routing failed: %v", txErr)
+	}
+
+	// Direct SELECT on child partitions as bronze_migrator sees 0 rows under child FORCE ROW LEVEL SECURITY.
+	var ownerChildCount int
+	if err := pools.migrator.QueryRow(ctx, "SELECT count(*) FROM public.raw_events_y2026m03 WHERE id = $1", marchRawID).Scan(&ownerChildCount); err != nil {
+		t.Fatalf("direct child SELECT as bronze_migrator: %v", err)
+	}
+	if ownerChildCount != 0 {
+		t.Fatalf("direct child SELECT as bronze_migrator returned %d rows, want 0 under child FORCE RLS", ownerChildCount)
+	}
+
+	// Direct SELECT on child partitions as bronze_app must be denied (42501); access must go via RLS parent.
+	var dummy int
+	directChildErr := pools.app.QueryRow(ctx, "SELECT count(*) FROM public.raw_events_y2026m03").Scan(&dummy)
+	assertPGErrorCode(t, directChildErr, "42501", "direct SELECT on child partition as bronze_app")
+	directDefaultErr := pools.app.QueryRow(ctx, "SELECT count(*) FROM public.raw_events_default").Scan(&dummy)
+	assertPGErrorCode(t, directDefaultErr, "42501", "direct SELECT on raw_events_default as bronze_app")
+
+	// Append-only triggers must block UPDATE, DELETE and TRUNCATE directly on child and default partitions too.
+	_, childUpdateErr := pools.migrator.Exec(ctx, "UPDATE public.raw_events_y2026m03 SET request_id = 'tampered' WHERE id = $1", marchRawID)
+	assertPGErrorCode(t, childUpdateErr, "55000", "UPDATE child partition as bronze_migrator")
+	_, childDeleteErr := pools.migrator.Exec(ctx, "DELETE FROM public.raw_events_y2026m03 WHERE id = $1", marchRawID)
+	assertPGErrorCode(t, childDeleteErr, "55000", "DELETE child partition as bronze_migrator")
+	_, childTruncErr := pools.migrator.Exec(ctx, "TRUNCATE public.raw_events_y2026m03")
+	assertPGErrorCode(t, childTruncErr, "55000", "TRUNCATE child partition as bronze_migrator")
+	_, defaultTruncErr := pools.migrator.Exec(ctx, "TRUNCATE public.raw_events_default")
+	assertPGErrorCode(t, defaultTruncErr, "55000", "TRUNCATE default partition as bronze_migrator")
+
+	// 6. Test transactional default-partition recovery: move the 2020-01 row from raw_events_default
+	// into a newly created raw_events_y2020m01 partition while preserving payload, child FORCE RLS
+	// and append-only triggers on both partitions.
+	var movedCount int64
+	if err := pools.migrator.QueryRow(
+		ctx,
+		"SELECT public.split_raw_events_default_partition($1)",
+		time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC),
+	).Scan(&movedCount); err != nil {
+		t.Fatalf("split_raw_events_default_partition(2020-01) error = %v", err)
+	}
+	if movedCount != 1 {
+		t.Fatalf("split_raw_events_default_partition(2020-01) moved = %d, want 1", movedCount)
+	}
+
+	if txErr := db.WithTenantTx(ctx, pools.app, tc, func(txCtx context.Context, tx pgx.Tx) error {
+		var splitPart string
+		if qErr := tx.QueryRow(txCtx, "SELECT tableoid::regclass::text FROM public.raw_events WHERE id = $1", defaultRawID).Scan(&splitPart); qErr != nil {
+			return fmt.Errorf("inspect tableoid after split: %w", qErr)
+		}
+		if splitPart != "raw_events_y2020m01" && splitPart != "public.raw_events_y2020m01" {
+			return fmt.Errorf("defaultRawID after split in %q, want raw_events_y2020m01", splitPart)
+		}
+		got, getErr := sqlcgen.New(tx).GetRawEventByID(txCtx, defaultRawID)
+		if getErr != nil {
+			return getErr
+		}
+		if !bytes.Equal(got.Payload, payload) {
+			return errors.New("defaultRawID payload changed after default-partition split")
+		}
+		return nil
+	}); txErr != nil {
+		t.Fatalf("verify split_raw_events_default_partition result: %v", txErr)
+	}
+
+	// Verify append-only triggers and child FORCE RLS catalog flags are still enforced on both partitions after split.
+	for _, partTable := range []string{"raw_events_default", "raw_events_y2020m01"} {
+		var rlsEnabled, rlsForced bool
+		if qErr := pools.migrator.QueryRow(ctx, `
+			SELECT c.relrowsecurity, c.relforcerowsecurity
+			FROM pg_class c
+			INNER JOIN pg_namespace n ON n.oid = c.relnamespace
+			WHERE n.nspname = 'public' AND c.relname = $1
+		`, partTable).Scan(&rlsEnabled, &rlsForced); qErr != nil {
+			t.Fatalf("inspect RLS flags for %s after split: %v", partTable, qErr)
+		}
+		if !rlsEnabled || !rlsForced {
+			t.Fatalf("partition %s RLS flags after split = (enabled=%v, forced=%v), want (true, true)", partTable, rlsEnabled, rlsForced)
+		}
+	}
+	_, defaultAfterSplitErr := pools.migrator.Exec(ctx, "DELETE FROM public.raw_events_default")
+	assertPGErrorCode(t, defaultAfterSplitErr, "55000", "DELETE raw_events_default after split")
+	_, splitChildDelErr := pools.migrator.Exec(ctx, "DELETE FROM public.raw_events_y2020m01 WHERE id = $1", defaultRawID)
+	assertPGErrorCode(t, splitChildDelErr, "55000", "DELETE split child partition raw_events_y2020m01")
+	directSplitErr := pools.app.QueryRow(ctx, "SELECT count(*) FROM public.raw_events_y2020m01").Scan(&dummy)
+	assertPGErrorCode(t, directSplitErr, "42501", "direct SELECT on split child partition as bronze_app")
 }
 
 func TestRLSIntegration_SecurityDefinerBootstrapAndSimpleProtocol(t *testing.T) {

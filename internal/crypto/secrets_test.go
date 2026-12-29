@@ -179,3 +179,58 @@ func TestRouteSecretAADAndGenerateSigningSecret(t *testing.T) {
 		t.Fatal("RouteSecretAAD must be domain-separated from SourceSecretAAD")
 	}
 }
+
+func TestNewKeyringFromConfigRotation(t *testing.T) {
+	t.Parallel()
+
+	k1Hex := hex.EncodeToString(syntheticKeyBytes(1))
+	k2B64 := base64.StdEncoding.EncodeToString(syntheticKeyBytes(2))
+
+	kr1, err := NewKeyringFromConfig(1, k1Hex, "")
+	if err != nil {
+		t.Fatalf("NewKeyringFromConfig(v1) error = %v", err)
+	}
+	tenantID := uuid.Must(uuid.NewV7())
+	sourceID := uuid.Must(uuid.NewV7())
+	aad1 := SourceSecretAAD(tenantID, "live", sourceID, 1)
+	ct1, ver1, err := kr1.Encrypt([]byte("secret_v1"), aad1)
+	if err != nil || ver1 != 1 {
+		t.Fatalf("Encrypt(v1) = (ver=%d, err=%v)", ver1, err)
+	}
+
+	kr2, err := NewKeyringFromConfig(2, k2B64, "1:"+k1Hex)
+	if err != nil {
+		t.Fatalf("NewKeyringFromConfig(v2+v1) error = %v", err)
+	}
+	aad2 := SourceSecretAAD(tenantID, "live", sourceID, 2)
+	ct2, ver2, err := kr2.Encrypt([]byte("secret_v2"), aad2)
+	if err != nil || ver2 != 2 {
+		t.Fatalf("Encrypt(v2) = (ver=%d, err=%v)", ver2, err)
+	}
+
+	got1, err := kr2.Decrypt(1, ct1, aad1)
+	if err != nil || string(got1) != "secret_v1" {
+		t.Fatalf("Decrypt(v1 on v2 keyring) = (%q, %v)", got1, err)
+	}
+	got2, err := kr2.Decrypt(2, ct2, aad2)
+	if err != nil || string(got2) != "secret_v2" {
+		t.Fatalf("Decrypt(v2 on v2 keyring) = (%q, %v)", got2, err)
+	}
+
+	for _, badPrev := range []string{
+		"2:" + k1Hex, // duplicates active version
+		"1:" + k1Hex + ",1:" + k1Hex,
+		"not-a-pair",
+		"0:" + k1Hex,
+		"1:too_short_key_secret_material",
+		"1:" + k1Hex + ",",
+	} {
+		_, err := NewKeyringFromConfig(2, k2B64, badPrev)
+		if err == nil {
+			t.Fatalf("NewKeyringFromConfig(prev=%q) succeeded, want error", badPrev)
+		}
+		if strings.Contains(err.Error(), "too_short_key_secret_material") {
+			t.Fatalf("error leaked raw key material: %v", err)
+		}
+	}
+}

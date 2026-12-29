@@ -5,12 +5,21 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/living-metal/bronze/internal/config"
+)
+
+const (
+	// AppRoleName is the required least-privilege PostgreSQL role for runtime commands.
+	AppRoleName = "bronze_app"
+	// MigratorRoleName is the required PostgreSQL table-owner role for schema migrations.
+	MigratorRoleName = "bronze_migrator"
 )
 
 // DefaultConnectTimeout bounds startup TCP connection and ping checks in NewPool.
@@ -103,4 +112,237 @@ func NewPool(ctx context.Context, cfg PoolConfig) (*pgxpool.Pool, error) {
 	}
 
 	return pool, nil
+}
+
+const verifyRoleSQL = `
+SELECT current_user, rolsuper, rolbypassrls
+FROM pg_roles
+WHERE rolname = current_user
+`
+
+// VerifyAppRole verifies that runtime commands (serve, worker) connect as the
+// least-privilege bronze_app role with NOSUPERUSER and NOBYPASSRLS so PostgreSQL
+// FORCE ROW LEVEL SECURITY is always enforced.
+func VerifyAppRole(ctx context.Context, q RowQuerier) error {
+	if q == nil {
+		return errors.New("row querier must not be nil")
+	}
+	var (
+		roleName  string
+		superUser bool
+		bypassRLS bool
+	)
+	if err := q.QueryRow(ctx, verifyRoleSQL).Scan(&roleName, &superUser, &bypassRLS); err != nil {
+		return fmt.Errorf("verify postgres app role: %w", err)
+	}
+	if roleName != AppRoleName || superUser || bypassRLS {
+		return fmt.Errorf(
+			"runtime database role must be %s (NOSUPERUSER, NOBYPASSRLS); got role=%q superuser=%t bypassrls=%t",
+			AppRoleName, roleName, superUser, bypassRLS,
+		)
+	}
+	return nil
+}
+
+// VerifyMigratorRole verifies that migration commands connect as the non-superuser
+// bronze_migrator table-owner role.
+func VerifyMigratorRole(ctx context.Context, q RowQuerier) error {
+	if q == nil {
+		return errors.New("row querier must not be nil")
+	}
+	var (
+		roleName  string
+		superUser bool
+		bypassRLS bool
+	)
+	if err := q.QueryRow(ctx, verifyRoleSQL).Scan(&roleName, &superUser, &bypassRLS); err != nil {
+		return fmt.Errorf("verify postgres migrator role: %w", err)
+	}
+	if roleName != MigratorRoleName || superUser {
+		return fmt.Errorf(
+			"migrator database role must be %s (NOSUPERUSER); got role=%q superuser=%t",
+			MigratorRoleName, roleName, superUser,
+		)
+	}
+	return nil
+}
+
+const verifyRuntimeReadinessSQL = `
+SELECT
+  current_user,
+  rolsuper,
+  rolbypassrls,
+  CASE
+    WHEN to_regprocedure('public.resolve_source_context(uuid)') IS NOT NULL
+    THEN has_function_privilege(current_user, 'public.resolve_source_context(uuid)', 'EXECUTE')
+    ELSE false
+  END AS can_resolve_source,
+  CASE
+    WHEN to_regprocedure('public.authenticate_api_key(text)') IS NOT NULL
+    THEN has_function_privilege(current_user, 'public.authenticate_api_key(text)', 'EXECUTE')
+    ELSE false
+  END AS can_auth_api_key,
+  CASE
+    WHEN to_regprocedure('public.lock_tenant_for_ingest()') IS NOT NULL
+    THEN has_function_privilege(current_user, 'public.lock_tenant_for_ingest()', 'EXECUTE')
+    ELSE false
+  END AS can_lock_tenant,
+  CASE
+    WHEN to_regclass('public.raw_events') IS NOT NULL
+    THEN has_table_privilege(current_user, 'public.raw_events', 'SELECT')
+      AND has_table_privilege(current_user, 'public.raw_events', 'INSERT')
+    ELSE false
+  END AS can_use_raw_events,
+  CASE
+    WHEN to_regclass('public.raw_event_dedup') IS NOT NULL
+    THEN has_table_privilege(current_user, 'public.raw_event_dedup', 'SELECT')
+      AND has_table_privilege(current_user, 'public.raw_event_dedup', 'INSERT')
+    ELSE false
+  END AS can_use_dedup,
+  CASE
+    WHEN to_regclass('public.sources') IS NOT NULL
+    THEN has_table_privilege(current_user, 'public.sources', 'SELECT')
+      AND has_table_privilege(current_user, 'public.sources', 'UPDATE')
+    ELSE false
+  END AS can_use_sources,
+  CASE
+    WHEN to_regclass('public.tenants') IS NOT NULL
+    THEN has_table_privilege(current_user, 'public.tenants', 'SELECT')
+    ELSE false
+  END AS can_read_tenants,
+  CASE
+    WHEN to_regclass($1 || '.river_job') IS NOT NULL
+    THEN has_table_privilege(current_user, $1 || '.river_job', 'SELECT')
+      AND has_table_privilege(current_user, $1 || '.river_job', 'INSERT')
+      AND has_table_privilege(current_user, $1 || '.river_job', 'UPDATE')
+    ELSE false
+  END AS can_use_river_job,
+  CASE
+    WHEN to_regclass($1 || '.river_job_id_seq') IS NOT NULL
+    THEN has_sequence_privilege(current_user, $1 || '.river_job_id_seq', 'USAGE')
+      AND has_sequence_privilege(current_user, $1 || '.river_job_id_seq', 'SELECT')
+    ELSE false
+  END AS can_use_river_seq
+FROM pg_roles
+WHERE rolname = current_user
+`
+
+// VerifyRuntimeReadiness performs a single inexpensive catalog query verifying
+// that PostgreSQL is reachable as bronze_app (NOSUPERUSER, NOBYPASSRLS) and that
+// required application tables, SECURITY DEFINER functions and River tables exist
+// with both read and write privileges checked separately.
+func VerifyRuntimeReadiness(ctx context.Context, q RowQuerier, riverSchema string) error {
+	if q == nil {
+		return errors.New("row querier must not be nil")
+	}
+	schema := strings.TrimSpace(riverSchema)
+	if schema == "" {
+		schema = DefaultRiverSchema
+	}
+
+	var (
+		roleName         string
+		superUser        bool
+		bypassRLS        bool
+		canResolveSource bool
+		canAuthAPIKey    bool
+		canLockTenant    bool
+		canUseRawEvents  bool
+		canUseDedup      bool
+		canUseSources    bool
+		canReadTenants   bool
+		canUseRiverJob   bool
+		canUseRiverSeq   bool
+	)
+	if err := q.QueryRow(ctx, verifyRuntimeReadinessSQL, schema).Scan(
+		&roleName,
+		&superUser,
+		&bypassRLS,
+		&canResolveSource,
+		&canAuthAPIKey,
+		&canLockTenant,
+		&canUseRawEvents,
+		&canUseDedup,
+		&canUseSources,
+		&canReadTenants,
+		&canUseRiverJob,
+		&canUseRiverSeq,
+	); err != nil {
+		return fmt.Errorf("verify postgres runtime readiness: %w", err)
+	}
+
+	if roleName != AppRoleName || superUser || bypassRLS {
+		return fmt.Errorf(
+			"runtime database role must be %s (NOSUPERUSER, NOBYPASSRLS); got role=%q superuser=%t bypassrls=%t",
+			AppRoleName, roleName, superUser, bypassRLS,
+		)
+	}
+	if !canResolveSource {
+		return errors.New("missing or inaccessible public.resolve_source_context(uuid); run bronze migrate up")
+	}
+	if !canAuthAPIKey {
+		return errors.New("missing or inaccessible public.authenticate_api_key(text); run bronze migrate up")
+	}
+	if !canLockTenant {
+		return errors.New("missing or inaccessible public.lock_tenant_for_ingest(); run bronze migrate up")
+	}
+	if !canUseRawEvents {
+		return errors.New("missing SELECT/INSERT privileges on public.raw_events; run bronze migrate up")
+	}
+	if !canUseDedup {
+		return errors.New("missing SELECT/INSERT privileges on public.raw_event_dedup; run bronze migrate up")
+	}
+	if !canUseSources {
+		return errors.New("missing SELECT/UPDATE privileges on public.sources; run bronze migrate up")
+	}
+	if !canReadTenants {
+		return errors.New("missing SELECT privilege on public.tenants; run bronze migrate up")
+	}
+	if !canUseRiverJob {
+		return fmt.Errorf("missing SELECT/INSERT/UPDATE privileges on %s.river_job; run bronze migrate up", schema)
+	}
+	if !canUseRiverSeq {
+		return fmt.Errorf("missing USAGE/SELECT privileges on %s.river_job_id_seq; run bronze migrate up", schema)
+	}
+	return nil
+}
+
+// VerifyDisposableTestDB verifies before running any migrations or test workers
+// that both the migrator and app connections target the exact same disposable
+// `*_test` database (unless BRONZE_ALLOW_DESTRUCTIVE_MIGRATE_TEST=1 is explicitly set).
+func VerifyDisposableTestDB(ctx context.Context, migratorQ, appQ RowQuerier) error {
+	if migratorQ == nil || appQ == nil {
+		return errors.New("migrator and app queriers must not be nil")
+	}
+	var migratorDB, appDB string
+	if err := migratorQ.QueryRow(ctx, "SELECT current_database()").Scan(&migratorDB); err != nil {
+		return fmt.Errorf("read migrator current_database(): %w", err)
+	}
+	if err := appQ.QueryRow(ctx, "SELECT current_database()").Scan(&appDB); err != nil {
+		return fmt.Errorf("read app current_database(): %w", err)
+	}
+	if migratorDB != appDB {
+		return fmt.Errorf("integration test pools target different databases: migrator=%q app=%q", migratorDB, appDB)
+	}
+	return checkDisposableDBName(migratorDB)
+}
+
+// VerifyDisposableTestDBSingle verifies that a single test connection targets a
+// disposable `*_test` database before starting test workers or mutating state.
+func VerifyDisposableTestDBSingle(ctx context.Context, q RowQuerier) error {
+	if q == nil {
+		return errors.New("row querier must not be nil")
+	}
+	var dbName string
+	if err := q.QueryRow(ctx, "SELECT current_database()").Scan(&dbName); err != nil {
+		return fmt.Errorf("read current_database(): %w", err)
+	}
+	return checkDisposableDBName(dbName)
+}
+
+func checkDisposableDBName(dbName string) error {
+	if strings.HasSuffix(dbName, "_test") || os.Getenv("BRONZE_ALLOW_DESTRUCTIVE_MIGRATE_TEST") == "1" {
+		return nil
+	}
+	return fmt.Errorf("refusing to run integration tests against non-test database %q; point BRONZE_TEST_* at a disposable *_test database (e.g. bronze_test)", dbName)
 }

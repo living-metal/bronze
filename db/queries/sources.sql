@@ -95,3 +95,17 @@ RETURNING
   secondary_key_version,
   secret_rotated_at,
   updated_at;
+
+-- name: LockTenantForIngest :one
+SELECT COALESCE(public.lock_tenant_for_ingest(), '')::text AS tenant_status;
+
+-- name: CheckSourceForIngest :one
+SELECT
+  s.status,
+  s.key_version,
+  s.secondary_key_version,
+  s.replay_window_seconds,
+  s.updated_at
+FROM public.sources s
+WHERE s.id = $1
+FOR SHARE OF s;
