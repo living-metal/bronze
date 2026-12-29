@@ -1,6 +1,8 @@
 package db
 
 import (
+	"context"
+	"errors"
 	"io/fs"
 	"os"
 	"strings"
@@ -98,32 +100,151 @@ func (failingFS) Open(_ string) (fs.File, error) {
 func TestHasSQLMigrations(t *testing.T) {
 	t.Parallel()
 
-	has, err := hasSQLMigrations(nil)
+	has, err := HasSQLMigrations(nil)
 	if err != nil || has {
-		t.Fatalf("hasSQLMigrations(nil) = (%v, %v), want (false, nil)", has, err)
+		t.Fatalf("HasSQLMigrations(nil) = (%v, %v), want (false, nil)", has, err)
 	}
 
 	emptyFS := fstest.MapFS{
 		".gitkeep": &fstest.MapFile{Data: []byte{}},
 	}
-	has, err = hasSQLMigrations(emptyFS)
+	has, err = HasSQLMigrations(emptyFS)
 	if err != nil || has {
-		t.Fatalf("hasSQLMigrations(emptyFS) = (%v, %v), want (false, nil)", has, err)
+		t.Fatalf("HasSQLMigrations(emptyFS) = (%v, %v), want (false, nil)", has, err)
 	}
 
 	populatedFS := fstest.MapFS{
 		"00001_init.sql": &fstest.MapFile{Data: []byte("-- +goose Up\nSELECT 1;\n")},
 	}
-	has, err = hasSQLMigrations(populatedFS)
+	has, err = HasSQLMigrations(populatedFS)
 	if err != nil || !has {
-		t.Fatalf("hasSQLMigrations(populatedFS) = (%v, %v), want (true, nil)", has, err)
+		t.Fatalf("HasSQLMigrations(populatedFS) = (%v, %v), want (true, nil)", has, err)
 	}
 
-	if _, err := hasSQLMigrations(failingFS{}); err == nil {
+	if _, err := HasSQLMigrations(failingFS{}); err == nil {
 		t.Fatal("expected error for unreadable migrations filesystem")
 	}
-	if _, err := hasSQLMigrations(os.DirFS("/nonexistent-bronze-migrations-dir")); err == nil {
+	if _, err := HasSQLMigrations(os.DirFS("/nonexistent-bronze-migrations-dir")); err == nil {
 		t.Fatal("expected error for nonexistent migrations directory")
+	}
+}
+
+type fnRow struct {
+	scanFn func(dest ...any) error
+}
+
+func (r fnRow) Scan(dest ...any) error {
+	return r.scanFn(dest...)
+}
+
+type fnQuerier struct {
+	row pgx.Row
+}
+
+func (q fnQuerier) QueryRow(_ context.Context, _ string, _ ...any) pgx.Row {
+	return q.row
+}
+
+func TestVerifyRolesAndRuntimeReadiness(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+
+	roleQuerier := func(name string, super, bypass bool) RowQuerier {
+		return fnQuerier{row: fnRow{scanFn: func(dest ...any) error {
+			s, ok := dest[0].(*string)
+			if !ok {
+				return errors.New("dest[0] is not *string")
+			}
+			b1, ok := dest[1].(*bool)
+			if !ok {
+				return errors.New("dest[1] is not *bool")
+			}
+			b2, ok := dest[2].(*bool)
+			if !ok {
+				return errors.New("dest[2] is not *bool")
+			}
+			*s = name
+			*b1 = super
+			*b2 = bypass
+			return nil
+		}}}
+	}
+
+	if err := VerifyAppRole(ctx, roleQuerier("bronze_app", false, false)); err != nil {
+		t.Fatalf("VerifyAppRole(valid) error = %v", err)
+	}
+	for _, bad := range []struct {
+		name   string
+		super  bool
+		bypass bool
+	}{
+		{name: "postgres", super: true, bypass: true},
+		{name: "bronze_migrator", super: false, bypass: false},
+		{name: "bronze_app", super: true, bypass: false},
+		{name: "bronze_app", super: false, bypass: true},
+	} {
+		if err := VerifyAppRole(ctx, roleQuerier(bad.name, bad.super, bad.bypass)); err == nil {
+			t.Fatalf("VerifyAppRole(%+v) succeeded, want error", bad)
+		}
+	}
+
+	if err := VerifyMigratorRole(ctx, roleQuerier("bronze_migrator", false, false)); err != nil {
+		t.Fatalf("VerifyMigratorRole(valid) error = %v", err)
+	}
+	if err := VerifyMigratorRole(ctx, roleQuerier("postgres", true, true)); err == nil {
+		t.Fatal("VerifyMigratorRole(postgres) succeeded, want error")
+	}
+	if err := VerifyMigratorRole(ctx, roleQuerier("bronze_app", false, false)); err == nil {
+		t.Fatal("VerifyMigratorRole(bronze_app) succeeded, want error")
+	}
+
+	readyQuerier := func(role string, super, bypass bool, flags [7]bool) RowQuerier {
+		return fnQuerier{row: fnRow{scanFn: func(dest ...any) error {
+			s, ok := dest[0].(*string)
+			if !ok {
+				return errors.New("dest[0] is not *string")
+			}
+			b1, ok := dest[1].(*bool)
+			if !ok {
+				return errors.New("dest[1] is not *bool")
+			}
+			b2, ok := dest[2].(*bool)
+			if !ok {
+				return errors.New("dest[2] is not *bool")
+			}
+			*s = role
+			*b1 = super
+			*b2 = bypass
+			for i := range flags {
+				bf, flagOK := dest[3+i].(*bool)
+				if !flagOK {
+					return errors.New("flag dest is not *bool")
+				}
+				*bf = flags[i]
+			}
+			return nil
+		}}}
+	}
+
+	allOK := [7]bool{true, true, true, true, true, true, true}
+	if err := VerifyRuntimeReadiness(ctx, readyQuerier("bronze_app", false, false, allOK), "river"); err != nil {
+		t.Fatalf("VerifyRuntimeReadiness(all ok) error = %v", err)
+	}
+	if err := VerifyRuntimeReadiness(ctx, readyQuerier("postgres", true, true, allOK), "river"); err == nil {
+		t.Fatal("VerifyRuntimeReadiness(superuser) succeeded, want error")
+	}
+	for i := range allOK {
+		broken := allOK
+		broken[i] = false
+		if err := VerifyRuntimeReadiness(ctx, readyQuerier("bronze_app", false, false, broken), "river"); err == nil {
+			t.Fatalf("VerifyRuntimeReadiness(missing check %d) succeeded, want error", i)
+		}
+	}
+
+	errQuerier := fnQuerier{row: fnRow{scanFn: func(_ ...any) error { return errors.New("db down") }}}
+	if err := VerifyRuntimeReadiness(ctx, errQuerier, "river"); err == nil {
+		t.Fatal("VerifyRuntimeReadiness(query error) succeeded, want error")
 	}
 }
 

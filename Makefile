@@ -49,10 +49,10 @@ test-cover: ## Run Go tests with race detector and atomic coverage profile
 	go test -race -count=1 -coverprofile=coverage.out -covermode=atomic ./...
 	go tool cover -func=coverage.out
 
-test-rls: ## Run Postgres RLS and database integration tests as bronze_app
+test-rls: ## Run Postgres RLS and database integration tests as bronze_app against disposable bronze_test
 	BRONZE_REQUIRE_DB_TESTS=1 \
-	BRONZE_TEST_MIGRATOR_DATABASE_URL=$${BRONZE_TEST_MIGRATOR_DATABASE_URL:-postgres://bronze_migrator:bronze_migrator_dev@127.0.0.1:5432/bronze?sslmode=disable} \
-	BRONZE_TEST_APP_DATABASE_URL=$${BRONZE_TEST_APP_DATABASE_URL:-postgres://bronze_app:bronze_app_dev@127.0.0.1:5432/bronze?sslmode=disable} \
+	BRONZE_TEST_MIGRATOR_DATABASE_URL=$${BRONZE_TEST_MIGRATOR_DATABASE_URL:-postgres://bronze_migrator:bronze_migrator_dev@127.0.0.1:5432/bronze_test?sslmode=disable} \
+	BRONZE_TEST_APP_DATABASE_URL=$${BRONZE_TEST_APP_DATABASE_URL:-postgres://bronze_app:bronze_app_dev@127.0.0.1:5432/bronze_test?sslmode=disable} \
 	go test -p 1 -race -count=1 -v ./... -run 'Test(RLS|Ingest|ZeroDrop|Ledger|Routing|Delivery)Integration'
 
 sqlc: ## Regenerate type-safe Go code from db/queries via sqlc
@@ -93,7 +93,7 @@ gitleaks: ## Run gitleaks secret scan across git history
 
 actionlint: ## Lint GitHub Actions workflow files and shell scripts
 	actionlint
-	shellcheck scripts/*.sh
+	shellcheck scripts/*.sh docker/postgres/init/*.sh
 
 verify-pg-roles: ## Verify PostgreSQL role separation invariants against local Postgres
 	./scripts/verify-pg-roles.sh

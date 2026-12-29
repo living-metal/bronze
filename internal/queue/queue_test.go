@@ -1,6 +1,7 @@
 package queue
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -23,6 +24,9 @@ func TestNewDefaultWorkers(t *testing.T) {
 	}
 	if err := (NoopWorker{}).Work(t.Context(), &river.Job[NoopJobArgs]{}); err != nil {
 		t.Fatalf("NoopWorker.Work() error = %v", err)
+	}
+	if err := (NormalizeRawEventWorker{}).Work(t.Context(), &river.Job[NormalizeRawEventArgs]{}); !errors.Is(err, ErrNormalizeHandlerUnconfigured) {
+		t.Fatalf("NormalizeRawEventWorker(nil handler).Work() err = %v, want ErrNormalizeHandlerUnconfigured", err)
 	}
 }
 
@@ -65,8 +69,17 @@ func TestNewWorkerConfig(t *testing.T) {
 	if cfg.Workers != workers {
 		t.Fatal("Workers registry was not preserved")
 	}
-	if q, ok := cfg.Queues[river.QueueDefault]; !ok || q.MaxWorkers != DefaultQueueMaxWorkers {
-		t.Fatalf("default queue config = (%#v, %v), want MaxWorkers=%d", q, ok, DefaultQueueMaxWorkers)
+	if !cfg.FetchOnlyKnownKinds {
+		t.Fatal("FetchOnlyKnownKinds = false, want true")
+	}
+	if cfg.FetchCooldown != DefaultFetchCooldown {
+		t.Fatalf("FetchCooldown = %v, want %v", cfg.FetchCooldown, DefaultFetchCooldown)
+	}
+	if cfg.JobTimeout != DefaultJobTimeout || cfg.RescueStuckJobsAfter != DefaultRescueStuckJobsAfter {
+		t.Fatalf("timeouts = (%v, %v), want (%v, %v)", cfg.JobTimeout, cfg.RescueStuckJobsAfter, DefaultJobTimeout, DefaultRescueStuckJobsAfter)
+	}
+	if q, ok := cfg.Queues[river.QueueDefault]; !ok || q.MaxWorkers != DefaultQueueMaxWorkers || DefaultQueueMaxWorkers < 200 {
+		t.Fatalf("default queue config = (%#v, %v), want MaxWorkers=%d (>=200)", q, ok, DefaultQueueMaxWorkers)
 	}
 }
 

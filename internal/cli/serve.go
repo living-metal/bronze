@@ -31,6 +31,7 @@ func newServeCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "serve",
 		Short: "Start the bronze HTTP ingestion and API server",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, logger, err := loadConfigAndLogger(rootOpts, cmd.ErrOrStderr())
 			if err != nil {
@@ -52,15 +53,7 @@ func newServeCmd(rootOpts *rootOptions) *cobra.Command {
 				readiness     api.ReadinessChecker
 				ingester      api.Ingester
 				authenticator api.KeyAuthenticator
-				redisChecker  *probe.RedisChecker
 			)
-
-			if !cfg.RedisURL.IsEmpty() {
-				redisChecker, err = probe.NewRedisChecker(cfg.RedisURL, readinessPingTimeout)
-				if err != nil {
-					return fmt.Errorf("init redis readiness probe: %w", err)
-				}
-			}
 
 			if !cfg.DatabaseURL.IsEmpty() {
 				pool, err = db.NewPool(ctx, db.PoolConfig{
@@ -73,6 +66,10 @@ func newServeCmd(rootOpts *rootOptions) *cobra.Command {
 					return fmt.Errorf("connect database: %w", err)
 				}
 				defer pool.Close()
+
+				if roleErr := db.VerifyAppRole(ctx, pool); roleErr != nil {
+					return fmt.Errorf("verify database role: %w", roleErr)
+				}
 
 				authenticator, err = api.NewPostgresKeyAuthenticator(pool)
 				if err != nil {
@@ -88,7 +85,11 @@ func newServeCmd(rootOpts *rootOptions) *cobra.Command {
 				}
 
 				if !cfg.EncryptionKey.IsEmpty() {
-					keyring, krErr := crypto.NewSingleKeyring(cfg.EncryptionKeyVersion, cfg.EncryptionKey.Value())
+					keyring, krErr := crypto.NewKeyringFromConfig(
+						cfg.EncryptionKeyVersion,
+						cfg.EncryptionKey.Value(),
+						cfg.PreviousEncryptionKeys.Value(),
+					)
 					if krErr != nil {
 						return fmt.Errorf("init encryption keyring: %w", krErr)
 					}
@@ -117,27 +118,22 @@ func newServeCmd(rootOpts *rootOptions) *cobra.Command {
 					{
 						Name: "postgres",
 						Check: func(checkCtx context.Context) error {
-							return pool.Ping(checkCtx)
+							return db.VerifyRuntimeReadiness(checkCtx, pool, cfg.RiverSchema)
 						},
 					},
-				}
-
-				if redisChecker != nil {
-					checks = append(checks, probe.NamedCheck{
-						Name:  "redis",
-						Check: redisChecker.Ready,
-					})
 				}
 
 				readiness = probe.NewCompositeChecker(readinessPingTimeout, checks...)
 			}
 
 			apiServer := api.New(api.Options{
-				Logger:             logger,
-				Readiness:          readiness,
-				Ingester:           ingester,
-				Authenticator:      authenticator,
-				MaxIngestBodyBytes: cfg.MaxIngestBodyBytes,
+				Logger:              logger,
+				Readiness:           readiness,
+				Ingester:            ingester,
+				Authenticator:       authenticator,
+				MaxIngestBodyBytes:  cfg.MaxIngestBodyBytes,
+				MaxConcurrentIngest: cfg.MaxConcurrentIngest,
+				IngestTimeout:       cfg.IngestTimeout,
 			})
 			httpServer := api.NewHTTPServer(cfg.HTTPAddr, apiServer.Router, cfg, logger)
 
@@ -148,7 +144,6 @@ func newServeCmd(rootOpts *rootOptions) *cobra.Command {
 					slog.String("version", buildinfo.Version),
 					slog.Bool("db_configured", pool != nil),
 					slog.Bool("ingest_enabled", ingester != nil),
-					slog.Bool("redis_configured", !cfg.RedisURL.IsEmpty()),
 				)
 				if serveErr := httpServer.ListenAndServe(); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 					errCh <- serveErr

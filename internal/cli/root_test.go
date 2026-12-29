@@ -56,3 +56,27 @@ func TestWorkerShutdownBudgets(t *testing.T) {
 		t.Fatalf("budgets(2s) = (%v, %v), want positive values summing <= 2s", softShort, hardShort)
 	}
 }
+
+func TestCLIRejectsUnexpectedArgsAndEmptyMigrationsDir(t *testing.T) {
+	t.Parallel()
+
+	for _, args := range [][]string{
+		{"version", "extra"},
+		{"openapi", "extra"},
+		{"serve", "extra"},
+		{"worker", "extra"},
+		{"migrate", "up", "extra"},
+		{"migrate", "down", "extra"},
+	} {
+		cmd := NewRootCmd()
+		cmd.SetArgs(args)
+		if err := cmd.ExecuteContext(t.Context()); err == nil {
+			t.Fatalf("bronze %v succeeded, want cobra.NoArgs error", args)
+		}
+	}
+
+	emptyDir := t.TempDir()
+	if _, _, err := resolveMigrationsFS(emptyDir); err == nil {
+		t.Fatalf("resolveMigrationsFS(%q) succeeded on empty dir, want ErrNoSQLMigrations", emptyDir)
+	}
+}

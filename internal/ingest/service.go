@@ -22,9 +22,14 @@ import (
 	"github.com/living-metal/bronze/internal/queue"
 )
 
-// ErrSourcePaused indicates the source exists but is currently paused by an operator.
-// Inbound HTTP handlers reply 503 Service Unavailable with Retry-After so providers retry safely.
-var ErrSourcePaused = errors.New("webhook source is paused")
+var (
+	// ErrSourcePaused indicates the source exists but is currently paused by an operator.
+	// Inbound HTTP handlers reply 503 Service Unavailable with Retry-After so providers retry safely.
+	ErrSourcePaused = errors.New("webhook source is paused")
+	// ErrStaleSourceRevision indicates the cached source revision changed in PostgreSQL
+	// before acceptance committed, requiring a fresh load and signature re-verification.
+	ErrStaleSourceRevision = errors.New("webhook source revision is stale")
+)
 
 // JobInserter is the minimal transactional River enqueue interface satisfied by *river.Client[pgx.Tx].
 type JobInserter interface {
@@ -36,10 +41,21 @@ type Store interface {
 	PersistWebhook(ctx context.Context, params PersistParams) (PersistResult, error)
 }
 
+// SourceRevision captures the cached source metadata checked inside the acceptance
+// transaction so paused/disabled sources, suspended tenants and rotated secrets take
+// effect immediately rather than waiting for cache TTL expiration.
+type SourceRevision struct {
+	UpdatedAt           time.Time
+	KeyVersion          int32
+	SecondaryKeyVersion *int32
+	ReplayWindowSeconds int32
+}
+
 // PersistParams captures verified webhook inputs for single-transaction storage.
 type PersistParams struct {
 	TenantContext     db.TenantContext
 	SourceID          uuid.UUID
+	ExpectedRevision  SourceRevision
 	ExternalEventID   string
 	Provider          string
 	ProviderEventType string
@@ -56,7 +72,8 @@ type PersistResult struct {
 	RawEventID uuid.UUID
 }
 
-// PostgresStore executes atomic raw_event_dedup + raw_events + river.InsertTx inside db.WithTenantTx.
+// PostgresStore executes atomic source eligibility check + raw_event_dedup +
+// raw_events + river.InsertTx inside db.WithTenantTx.
 type PostgresStore struct {
 	pool        *pgxpool.Pool
 	riverClient JobInserter
@@ -78,8 +95,8 @@ func NewPostgresStore(pool *pgxpool.Pool, riverClient JobInserter) (*PostgresSto
 	}, nil
 }
 
-// PersistWebhook runs SET LOCAL RLS context -> raw_event_dedup -> raw_events -> riverClient.InsertTx
-// inside one atomic pgx.Tx.
+// PersistWebhook runs SET LOCAL RLS context -> live source/tenant eligibility & revision check ->
+// raw_event_dedup -> raw_events -> riverClient.InsertTx inside one atomic pgx.Tx.
 func (s *PostgresStore) PersistWebhook(ctx context.Context, params PersistParams) (PersistResult, error) {
 	rawEventID, err := db.NewID()
 	if err != nil {
@@ -90,6 +107,26 @@ func (s *PostgresStore) PersistWebhook(ctx context.Context, params PersistParams
 	var result PersistResult
 	if err := db.WithTenantTx(ctx, s.pool, params.TenantContext, func(txCtx context.Context, tx pgx.Tx) error {
 		q := sqlcgen.New(tx)
+
+		liveSource, checkErr := q.CheckSourceForIngest(txCtx, params.SourceID)
+		if checkErr != nil {
+			if errors.Is(checkErr, pgx.ErrNoRows) {
+				return ErrSourceNotFound
+			}
+			return fmt.Errorf("check source eligibility: %w", checkErr)
+		}
+		if liveSource.TenantStatus != "active" || liveSource.Status == "disabled" {
+			return ErrSourceNotFound
+		}
+		if liveSource.Status == "paused" {
+			return ErrSourcePaused
+		}
+		if liveSource.Status != "active" {
+			return ErrSourceNotFound
+		}
+		if !revisionMatches(liveSource, params.ExpectedRevision) {
+			return ErrStaleSourceRevision
+		}
 
 		_, dedupErr := q.InsertRawEventDedup(txCtx, sqlcgen.InsertRawEventDedupParams{
 			TenantID:        params.TenantContext.TenantID,
@@ -148,6 +185,29 @@ func (s *PostgresStore) PersistWebhook(ctx context.Context, params PersistParams
 	return result, nil
 }
 
+func revisionMatches(live sqlcgen.CheckSourceForIngestRow, expected SourceRevision) bool {
+	if expected.UpdatedAt.IsZero() {
+		return true
+	}
+	if !live.UpdatedAt.Equal(expected.UpdatedAt) {
+		return false
+	}
+	if live.KeyVersion != expected.KeyVersion || live.ReplayWindowSeconds != expected.ReplayWindowSeconds {
+		return false
+	}
+	return int32PtrEqual(live.SecondaryKeyVersion, expected.SecondaryKeyVersion)
+}
+
+func int32PtrEqual(a, b *int32) bool {
+	if a == nil && b == nil {
+		return true
+	}
+	if a == nil || b == nil {
+		return false
+	}
+	return *a == *b
+}
+
 // Result is returned by Service.Ingest for accepted (202) and duplicate (200) webhooks.
 type Result struct {
 	Duplicate       bool      `json:"-"`
@@ -158,7 +218,8 @@ type Result struct {
 }
 
 // Service coordinates cached source lookup, constant-time signature verification,
-// rate-limited refresh on rotation mismatch and single-tx zero-drop persistence.
+// rate-limited refresh on rotation mismatch, live DB revision enforcement and
+// single-tx zero-drop persistence.
 type Service struct {
 	cache *SourceCache
 	store Store
@@ -229,7 +290,7 @@ func (s *Service) Ingest(ctx context.Context, sourceID uuid.UUID, headers http.H
 	now := s.now()
 	verifyErr := s.verifyAgainstSource(cached, headers, rawBody, now)
 	if errors.Is(verifyErr, ErrInvalidSignature) && fromCache {
-		refreshed, didRefresh, refreshErr := s.cache.RefreshIfAllowed(ctx, sourceID)
+		refreshed, didRefresh, refreshErr := s.cache.RefreshIfAllowed(ctx, sourceID, cached.Generation)
 		if refreshErr != nil {
 			if errors.Is(refreshErr, ErrSourceNotFound) {
 				return Result{}, ErrSourceNotFound
@@ -255,62 +316,92 @@ func (s *Service) Ingest(ctx context.Context, sourceID uuid.UUID, headers http.H
 		return Result{}, verifyErr
 	}
 
-	meta, err := ExtractEventMetadata(cached.Context.Provider, headers, rawBody, cached.Context.Config)
-	if err != nil {
-		return Result{}, err
-	}
-
 	scrubbedHeaders, err := ScrubHeaders(headers)
 	if err != nil {
 		return Result{}, err
 	}
-
 	digest := sha256.Sum256(rawBody)
+	contentType := SanitizeContentType(headers.Get("Content-Type"))
+	requestID := logging.RequestIDFromContext(ctx)
 
-	persisted, err := s.store.PersistWebhook(ctx, PersistParams{
-		TenantContext:     cached.Context.TenantContext(),
-		SourceID:          cached.Context.SourceID,
-		ExternalEventID:   meta.ExternalEventID,
-		Provider:          cached.Context.Provider,
-		ProviderEventType: meta.ProviderEventType,
-		ScrubbedHeaders:   scrubbedHeaders,
-		RawBody:           rawBody,
-		PayloadSHA256:     digest[:],
-		ContentType:       SanitizeContentType(headers.Get("Content-Type")),
-		RequestID:         logging.RequestIDFromContext(ctx),
-	})
-	if err != nil {
-		return Result{}, err
+	for attempt := range 2 {
+		meta, metaErr := ExtractEventMetadata(cached.Context.Provider, headers, rawBody, cached.Context.Config)
+		if metaErr != nil {
+			return Result{}, metaErr
+		}
+
+		persisted, persistErr := s.store.PersistWebhook(ctx, PersistParams{
+			TenantContext: cached.Context.TenantContext(),
+			SourceID:      cached.Context.SourceID,
+			ExpectedRevision: SourceRevision{
+				UpdatedAt:           cached.Context.UpdatedAt,
+				KeyVersion:          cached.Context.KeyVersion,
+				SecondaryKeyVersion: cached.Context.SecondaryKeyVersion,
+				ReplayWindowSeconds: cached.Context.ReplayWindowSeconds,
+			},
+			ExternalEventID:   meta.ExternalEventID,
+			Provider:          cached.Context.Provider,
+			ProviderEventType: meta.ProviderEventType,
+			ScrubbedHeaders:   scrubbedHeaders,
+			RawBody:           rawBody,
+			PayloadSHA256:     digest[:],
+			ContentType:       contentType,
+			RequestID:         requestID,
+		})
+		if persistErr == nil {
+			if persisted.Duplicate {
+				return Result{
+					Duplicate:       true,
+					Status:          "duplicate",
+					SourceID:        cached.Context.SourceID,
+					ExternalEventID: meta.ExternalEventID,
+				}, nil
+			}
+			return Result{
+				Duplicate:       false,
+				Status:          "accepted",
+				SourceID:        cached.Context.SourceID,
+				ExternalEventID: meta.ExternalEventID,
+				RawEventID:      persisted.RawEventID.String(),
+			}, nil
+		}
+
+		if errors.Is(persistErr, ErrSourceNotFound) || errors.Is(persistErr, ErrSourcePaused) {
+			s.cache.Evict(sourceID, cached.Generation)
+			return Result{}, persistErr
+		}
+
+		if errors.Is(persistErr, ErrStaleSourceRevision) && attempt == 0 {
+			refreshed, refreshErr := s.cache.ForceRefresh(ctx, sourceID, cached.Generation)
+			if refreshErr != nil {
+				return Result{}, refreshErr
+			}
+			cached = refreshed
+			if cached.Context.Status == "paused" {
+				return Result{}, ErrSourcePaused
+			}
+			if reVerifyErr := s.verifyAgainstSource(cached, headers, rawBody, s.now()); reVerifyErr != nil {
+				return Result{}, reVerifyErr
+			}
+			continue
+		}
+
+		return Result{}, persistErr
 	}
 
-	if persisted.Duplicate {
-		return Result{
-			Duplicate:       true,
-			Status:          "duplicate",
-			SourceID:        cached.Context.SourceID,
-			ExternalEventID: meta.ExternalEventID,
-		}, nil
-	}
-
-	return Result{
-		Duplicate:       false,
-		Status:          "accepted",
-		SourceID:        cached.Context.SourceID,
-		ExternalEventID: meta.ExternalEventID,
-		RawEventID:      persisted.RawEventID.String(),
-	}, nil
+	return Result{}, ErrStaleSourceRevision
 }
 
 func (s *Service) verifyAgainstSource(cached CachedSource, headers http.Header, rawBody []byte, now time.Time) error {
 	window := time.Duration(cached.Context.ReplayWindowSeconds) * time.Second
-	return VerifySignature(
+	return VerifySignatureWithConfig(
 		cached.Context.Provider,
 		headers,
 		rawBody,
 		cached.PrimarySecret,
 		cached.SecondarySecret,
 		window,
-		cached.Context.Config,
+		cached.CustomConfig,
 		now,
 	)
 }

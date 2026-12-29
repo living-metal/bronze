@@ -140,9 +140,52 @@ func TestExtractEventMetadataAndScrubHeaders(t *testing.T) {
 		t.Fatalf("Stripe non-string id err = %v, want ErrInvalidPayload", stripeErr)
 	}
 
+	// Unsigned headers MUST NOT override the authenticated JSON body event ID or type.
+	spoofHdrs := http.Header{}
+	spoofHdrs.Set("X-Webhook-Event-Id", "spoofed_header_id")
+	spoofHdrs.Set("X-Webhook-Event-Type", "spoofed.type")
+	customMeta, err := ExtractEventMetadata(ProviderCustomHMAC, spoofHdrs, largeIDBody, nil)
+	if err != nil {
+		t.Fatalf("ExtractEventMetadata(custom with spoof headers) error = %v", err)
+	}
+	if customMeta.ExternalEventID != "9007199254740993" || customMeta.ProviderEventType != "payout.paid" {
+		t.Fatalf("unsigned header altered authenticated identity: got %+v", customMeta)
+	}
+
+	// Valid surrogate pair and escaped literal backslash-u must pass.
+	validUnicodeBody := []byte(`{"id":"evt_\uD83D\uDE00","type":"charge.succeeded","note":"literal \\uD800"}`)
+	validMeta, err := ExtractEventMetadata(ProviderStripe, http.Header{}, validUnicodeBody, nil)
+	if err != nil || validMeta.ExternalEventID != "evt_😀" {
+		t.Fatalf("valid surrogate pair failed: meta=%+v err=%v", validMeta, err)
+	}
+
+	// Ambiguous JSON (duplicate keys, case-variants of id/type, trailing tokens, malformed surrogates) MUST fail.
+	badPayloads := []struct {
+		name string
+		body string
+	}{
+		{name: "duplicate id key", body: `{"id":"evt_1","id":"evt_2","type":"charge.succeeded"}`},
+		{name: "case variant ID alongside id", body: `{"id":"evt_1","ID":"evt_2"}`},
+		{name: "uppercase ID only", body: `{"ID":"evt_1"}`},
+		{name: "case variant TYPE", body: `{"id":"evt_1","type":"a","TYPE":"b"}`},
+		{name: "duplicate arbitrary top-level key", body: `{"id":"evt_1","meta":1,"meta":2}`},
+		{name: "trailing JSON object", body: `{"id":"evt_1"}{"id":"evt_2"}`},
+		{name: "lone high surrogate", body: `{"id":"evt_\uD800"}`},
+		{name: "lone low surrogate", body: `{"id":"evt_\uDC00"}`},
+		{name: "high surrogate followed by non-surrogate", body: `{"id":"evt_\uD800\u0041"}`},
+		{name: "truncated unicode escape", body: `{"id":"evt_\u12"}`},
+		{name: "nul unicode escape in id", body: `{"id":"evt_\u0000"}`},
+	}
+	for _, tc := range badPayloads {
+		if _, badErr := ExtractEventMetadata(ProviderStripe, http.Header{}, []byte(tc.body), nil); !errors.Is(badErr, ErrInvalidPayload) {
+			t.Fatalf("ExtractEventMetadata(%s) err = %v, want ErrInvalidPayload", tc.name, badErr)
+		}
+	}
+
 	hdrs := http.Header{}
 	hdrs.Set("Content-Type", "application/json")
 	hdrs.Set("User-Agent", "Stripe/1.0")
+	hdrs.Set("X-Webhook-Event-Id", "unsigned_id_ignored")
 	hdrs.Set("Authorization", "Bearer should_never_be_stored")
 	hdrs.Set("Stripe-Signature", "t=1,v1=should_never_be_stored")
 	scrubbed, err := ScrubHeaders(hdrs)
@@ -161,5 +204,8 @@ func TestExtractEventMetadataAndScrubHeaders(t *testing.T) {
 	}
 	if _, hasSig := decoded["stripe-signature"]; hasSig {
 		t.Fatal("ScrubHeaders leaked Stripe-Signature header")
+	}
+	if _, hasEventID := decoded["x-webhook-event-id"]; hasEventID {
+		t.Fatal("ScrubHeaders unexpectedly persisted unsigned X-Webhook-Event-Id")
 	}
 }

@@ -1,6 +1,7 @@
 package queue_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -9,6 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -139,6 +143,10 @@ func setupZeroDropPools(t *testing.T) (migratorPool, appPool *pgxpool.Pool) {
 	}
 	t.Cleanup(appPool.Close)
 
+	if roleErr := db.VerifyAppRole(ctx, appPool); roleErr != nil {
+		t.Fatalf("VerifyAppRole() error = %v", roleErr)
+	}
+
 	return migratorPool, appPool
 }
 
@@ -240,10 +248,12 @@ func TestZeroDropIntegration_KillWorkerMidBurstAndRestart(t *testing.T) {
 		t.Fatalf("logging.New(worker) error = %v", err)
 	}
 
+	noopTestHandler := func(_ context.Context, _ queue.NormalizeRawEventArgs) error { return nil }
+
 	workers1 := river.NewWorkers()
 	river.AddWorker(workers1, queue.NoopWorker{})
 	river.AddWorker(workers1, instrumentedNormalizeWorker{
-		base:     queue.NormalizeRawEventWorker{Logger: workerLogger},
+		base:     queue.NormalizeRawEventWorker{Logger: workerLogger, Handler: noopTestHandler},
 		sourceID: sourceID,
 		delay:    2 * time.Second,
 		started:  &w1Started,
@@ -317,7 +327,7 @@ func TestZeroDropIntegration_KillWorkerMidBurstAndRestart(t *testing.T) {
 	for i := range burstSize {
 		go func(idx int) {
 			defer wg.Done()
-			reqID := fmt.Sprintf("req-zerodrop-%02d", idx)
+			reqID := uuid.Must(uuid.NewV7()).String()
 			body := fmt.Appendf(nil, `{"id":"evt_zd_%02d","type":"payment_intent.succeeded","amount_minor":%d}`, idx, 1000+idx)
 			req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, httpSrv.URL+"/v1/ingest/"+sourceID.String(), bytes.NewReader(body))
 			if reqErr != nil {
@@ -404,7 +414,7 @@ func TestZeroDropIntegration_KillWorkerMidBurstAndRestart(t *testing.T) {
 	workers2 := river.NewWorkers()
 	river.AddWorker(workers2, queue.NoopWorker{})
 	river.AddWorker(workers2, instrumentedNormalizeWorker{
-		base:           queue.NormalizeRawEventWorker{Logger: workerLogger},
+		base:           queue.NormalizeRawEventWorker{Logger: workerLogger, Handler: noopTestHandler},
 		sourceID:       sourceID,
 		delay:          0,
 		completedCount: &w2Completed,
@@ -500,7 +510,7 @@ func TestZeroDropIntegration_KillWorkerMidBurstAndRestart(t *testing.T) {
 	}
 }
 
-func TestZeroDropIntegration_DirectListenNotifyWorkerDrain(t *testing.T) {
+func TestZeroDropIntegration_DirectListenNotifyAndProductionWorkerSafety(t *testing.T) {
 	_, appPool := setupZeroDropPools(t)
 	ctx := t.Context()
 
@@ -510,7 +520,86 @@ func TestZeroDropIntegration_DirectListenNotifyWorkerDrain(t *testing.T) {
 		t.Fatalf("logging.New() error = %v", err)
 	}
 
-	workers := queue.NewDefaultWorkersWithLogger(logger)
+	// 1. Verify production default worker (NewDefaultWorkersWithLogger + FetchOnlyKnownKinds)
+	// does NOT silently consume or complete ingest.normalize_raw_event jobs!
+	prodWorkers := queue.NewDefaultWorkersWithLogger(logger)
+	prodClient, err := queue.NewWorkerClient(appPool, prodWorkers, queue.Config{
+		Schema:                 db.DefaultRiverSchema,
+		Logger:                 logger,
+		PollOnly:               false,
+		LeaderElectionDisabled: true,
+		FetchPollInterval:      50 * time.Millisecond,
+		Queues: map[string]river.QueueConfig{
+			river.QueueDefault: {MaxWorkers: 2},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWorkerClient(prod) error = %v", err)
+	}
+	if startErr := prodClient.Start(ctx); startErr != nil {
+		t.Fatalf("prodClient.Start() error = %v", startErr)
+	}
+
+	rawID, err := db.NewID()
+	if err != nil {
+		t.Fatalf("db.NewID() error = %v", err)
+	}
+	reqID := uuid.Must(uuid.NewV7()).String()
+
+	tx, err := appPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("appPool.Begin() error = %v", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+			t.Errorf("tx.Rollback() error = %v", rbErr)
+		}
+	}()
+
+	if _, insErr := prodClient.InsertTx(ctx, tx, queue.NormalizeRawEventArgs{
+		TenantID:          uuid.Must(uuid.NewV7()),
+		Environment:       string(db.EnvSandbox),
+		SourceID:          uuid.Must(uuid.NewV7()),
+		RawEventID:        rawID,
+		RawEventCreatedAt: time.Now().UTC(),
+		Provider:          ingest.ProviderStripe,
+		RequestID:         reqID,
+	}, nil); insErr != nil {
+		t.Fatalf("prodClient.InsertTx() error = %v", insErr)
+	}
+	if commitErr := tx.Commit(ctx); commitErr != nil {
+		t.Fatalf("tx.Commit() error = %v", commitErr)
+	}
+
+	time.Sleep(350 * time.Millisecond)
+	var stateUnderProd string
+	if scanErr := appPool.QueryRow(
+		ctx,
+		"SELECT state::text FROM river.river_job WHERE kind = $1 AND args->>'raw_event_id' = $2",
+		queue.NormalizeRawEventKind,
+		rawID.String(),
+	).Scan(&stateUnderProd); scanErr != nil {
+		t.Fatalf("query job state under default worker: %v", scanErr)
+	}
+	if stateUnderProd != "available" {
+		t.Fatalf("default production worker changed normalize job state to %q, want 'available' (unconsumed)", stateUnderProd)
+	}
+
+	prodStopCtx, prodStopCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer prodStopCancel()
+	if stopErr := prodClient.Stop(prodStopCtx); stopErr != nil {
+		t.Fatalf("prodClient.Stop() error = %v", stopErr)
+	}
+
+	// 2. Now start a worker with an explicit normalization handler over direct LISTEN/NOTIFY
+	// and verify the surviving job drains cleanly.
+	var handled atomic.Bool
+	workers := queue.NewWorkers(logger, func(_ context.Context, args queue.NormalizeRawEventArgs) error {
+		if args.RawEventID == rawID {
+			handled.Store(true)
+		}
+		return nil
+	})
 
 	client, err := queue.NewWorkerClient(appPool, workers, queue.Config{
 		Schema:   db.DefaultRiverSchema,
@@ -545,35 +634,6 @@ func TestZeroDropIntegration_DirectListenNotifyWorkerDrain(t *testing.T) {
 		}
 	})
 
-	rawID, err := db.NewID()
-	if err != nil {
-		t.Fatalf("db.NewID() error = %v", err)
-	}
-	tx, err := appPool.Begin(ctx)
-	if err != nil {
-		t.Fatalf("appPool.Begin() error = %v", err)
-	}
-	defer func() {
-		if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
-			t.Errorf("tx.Rollback() error = %v", rbErr)
-		}
-	}()
-
-	if _, insErr := client.InsertTx(ctx, tx, queue.NormalizeRawEventArgs{
-		TenantID:          uuid.Must(uuid.NewV7()),
-		Environment:       string(db.EnvSandbox),
-		SourceID:          uuid.Must(uuid.NewV7()),
-		RawEventID:        rawID,
-		RawEventCreatedAt: time.Now().UTC(),
-		Provider:          ingest.ProviderStripe,
-		RequestID:         "req-listen-notify-01",
-	}, nil); insErr != nil {
-		t.Fatalf("client.InsertTx() error = %v", insErr)
-	}
-	if commitErr := tx.Commit(ctx); commitErr != nil {
-		t.Fatalf("tx.Commit() error = %v", commitErr)
-	}
-
 	deadline := time.Now().Add(10 * time.Second)
 	for {
 		var state string
@@ -594,8 +654,358 @@ func TestZeroDropIntegration_DirectListenNotifyWorkerDrain(t *testing.T) {
 	if err := stopClient(); err != nil {
 		t.Fatalf("client.Stop(listen) error = %v", err)
 	}
-
-	if !bytes.Contains([]byte(logBuf.String()), []byte(`"request_id":"req-listen-notify-01"`)) {
+	if !handled.Load() {
+		t.Fatal("explicit normalize handler did not run for rawID")
+	}
+	if !bytes.Contains([]byte(logBuf.String()), []byte(`"request_id":"`+reqID+`"`)) {
 		t.Fatalf("LISTEN/NOTIFY worker log missing request_id: %s", logBuf.String())
+	}
+}
+
+// TestZeroDropHelperWorkerProcess is re-executed as an isolated OS subprocess by
+// TestZeroDropIntegration_SubprocessCrashRecovery and deliberately killed with SIGKILL
+// while holding running River jobs.
+func TestZeroDropHelperWorkerProcess(t *testing.T) {
+	if os.Getenv("BRONZE_ZERODROP_HELPER") != "1" {
+		return
+	}
+
+	appURL := os.Getenv("BRONZE_TEST_APP_DATABASE_URL")
+	targetSourceID, err := uuid.Parse(os.Getenv("BRONZE_HELPER_SOURCE_ID"))
+	if err != nil {
+		t.Fatalf("parse BRONZE_HELPER_SOURCE_ID: %v", err)
+	}
+
+	ctx := t.Context()
+	appPool, err := db.NewPool(ctx, db.PoolConfig{DatabaseURL: config.Secret(appURL), MaxConns: 6, MinConns: 1})
+	if err != nil {
+		t.Fatalf("helper connect app pool: %v", err)
+	}
+	defer appPool.Close()
+
+	workers := queue.NewWorkers(nil, func(jobCtx context.Context, args queue.NormalizeRawEventArgs) error {
+		if args.SourceID != targetSourceID {
+			return nil
+		}
+		// Hold jobs in running state long enough for the parent test to send SIGKILL.
+		select {
+		case <-time.After(30 * time.Second):
+			return nil
+		case <-jobCtx.Done():
+			return jobCtx.Err()
+		}
+	})
+
+	client, err := queue.NewWorkerClient(appPool, workers, queue.Config{
+		Schema:                 db.DefaultRiverSchema,
+		PollOnly:               true,
+		LeaderElectionDisabled: true,
+		FetchPollInterval:      50 * time.Millisecond,
+		JobTimeout:             1 * time.Second,
+		RescueStuckJobsAfter:   2 * time.Second,
+		Queues: map[string]river.QueueConfig{
+			river.QueueDefault: {MaxWorkers: 4},
+		},
+	})
+	if err != nil {
+		t.Fatalf("helper NewWorkerClient: %v", err)
+	}
+	if err := client.Start(ctx); err != nil {
+		t.Fatalf("helper client.Start: %v", err)
+	}
+
+	// Block until SIGKILL from parent test.
+	select {
+	case <-time.After(60 * time.Second):
+	case <-ctx.Done():
+	}
+}
+
+type fastRetryNormalizeWorker struct {
+	river.WorkerDefaults[queue.NormalizeRawEventArgs]
+	base queue.NormalizeRawEventWorker
+}
+
+func (w fastRetryNormalizeWorker) NextRetry(_ *river.Job[queue.NormalizeRawEventArgs]) time.Time {
+	return time.Now().Add(100 * time.Millisecond)
+}
+
+func (w fastRetryNormalizeWorker) Work(ctx context.Context, job *river.Job[queue.NormalizeRawEventArgs]) error {
+	return w.base.Work(ctx, job)
+}
+
+func TestZeroDropIntegration_SubprocessCrashRecovery(t *testing.T) {
+	migratorPool, appPool := setupZeroDropPools(t)
+	ctx := t.Context()
+
+	insertClient, err := queue.NewInsertOnlyClient(appPool, queue.Config{Schema: db.DefaultRiverSchema})
+	if err != nil {
+		t.Fatalf("NewInsertOnlyClient() error = %v", err)
+	}
+
+	masterKey := make([]byte, crypto.KeySize)
+	for i := range masterKey {
+		masterKey[i] = byte(0x88 + i)
+	}
+	keyring, err := crypto.NewKeyring(1, map[int32][]byte{1: masterKey})
+	if err != nil {
+		t.Fatalf("NewKeyring() error = %v", err)
+	}
+
+	ingestSvc, err := ingest.NewPostgresService(appPool, insertClient, keyring, ingest.SourceCacheOptions{})
+	if err != nil {
+		t.Fatalf("NewPostgresService() error = %v", err)
+	}
+
+	apiSrv := api.New(api.Options{Ingester: ingestSvc})
+	httpSrv := httptest.NewServer(apiSrv.Router)
+	t.Cleanup(httpSrv.Close)
+
+	tenantID, err := db.NewID()
+	if err != nil {
+		t.Fatalf("NewID() error = %v", err)
+	}
+	sourceID, err := db.NewID()
+	if err != nil {
+		t.Fatalf("NewID() error = %v", err)
+	}
+	if _, createErr := sqlcgen.New(migratorPool).CreateTenant(ctx, sqlcgen.CreateTenantParams{
+		ID:     tenantID,
+		Name:   "Crash Recovery Tenant",
+		Slug:   "crash-rec-" + tenantID.String()[24:],
+		Status: "active",
+	}); createErr != nil {
+		t.Fatalf("CreateTenant() error = %v", createErr)
+	}
+
+	secret := []byte("synthetic_sigkill_stripe_secret")
+	aad := crypto.SourceSecretAAD(tenantID, string(db.EnvLive), sourceID, 1)
+	ct, ver, err := keyring.Encrypt(secret, aad)
+	if err != nil {
+		t.Fatalf("Encrypt() error = %v", err)
+	}
+
+	tc := db.TenantContext{TenantID: tenantID, Environment: db.EnvLive}
+	if txErr := db.WithTenantTx(ctx, appPool, tc, func(txCtx context.Context, tx pgx.Tx) error {
+		_, srcErr := sqlcgen.New(tx).CreateSource(txCtx, sqlcgen.CreateSourceParams{
+			ID:                      sourceID,
+			TenantID:                tenantID,
+			Environment:             string(db.EnvLive),
+			Name:                    "Stripe SIGKILL Recovery",
+			Provider:                ingest.ProviderStripe,
+			Status:                  "active",
+			SigningSecretCiphertext: ct,
+			KeyVersion:              ver,
+			ReplayWindowSeconds:     300,
+			Config:                  []byte(`{}`),
+		})
+		return srcErr
+	}); txErr != nil {
+		t.Fatalf("CreateSource() error = %v", txErr)
+	}
+
+	// 1. Spawn a real OS worker subprocess that claims jobs and holds them running.
+	exePath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("os.Executable() error = %v", err)
+	}
+	cmd := exec.CommandContext(ctx, exePath, "-test.run=^TestZeroDropHelperWorkerProcess$")
+	cmd.Env = append(os.Environ(),
+		"BRONZE_ZERODROP_HELPER=1",
+		"BRONZE_HELPER_SOURCE_ID="+sourceID.String(),
+	)
+	if startErr := cmd.Start(); startErr != nil {
+		t.Fatalf("start crash-test worker subprocess: %v", startErr)
+	}
+	var waited atomic.Bool
+	t.Cleanup(func() {
+		if waited.Load() {
+			return
+		}
+		if cmd.Process != nil {
+			if killErr := cmd.Process.Kill(); killErr != nil && !errors.Is(killErr, os.ErrProcessDone) {
+				t.Logf("cleanup subprocess kill: %v", killErr)
+			}
+		}
+		if waitErr := cmd.Wait(); waitErr != nil {
+			t.Logf("cleanup subprocess wait: %v", waitErr)
+		}
+	})
+
+	// 2. Accept 8 webhooks via HTTP while the subprocess worker is active.
+	const totalEvents = 8
+	acceptedIDs := make(map[uuid.UUID]struct{}, totalEvents)
+	for i := range totalEvents {
+		body := fmt.Appendf(nil, `{"id":"evt_sigkill_%02d","type":"charge.succeeded","amount_minor":%d}`, i, 2000+i)
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, httpSrv.URL+"/v1/ingest/"+sourceID.String(), bytes.NewReader(body))
+		if reqErr != nil {
+			t.Fatalf("NewRequest() error = %v", reqErr)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Stripe-Signature", ingest.ComputeStripeSignatureHeader(secret, time.Now().UTC(), body))
+
+		resp, doErr := httpSrv.Client().Do(req)
+		if doErr != nil {
+			t.Fatalf("Do() error = %v", doErr)
+		}
+		var res ingest.Result
+		decErr := json.NewDecoder(resp.Body).Decode(&res)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusAccepted || decErr != nil {
+			t.Fatalf("event %d status=%d err=%v, want 202", i, resp.StatusCode, decErr)
+		}
+		acceptedIDs[uuid.MustParse(res.RawEventID)] = struct{}{}
+	}
+
+	// 3. Wait until the subprocess worker holds >= 2 jobs actively in 'running' state,
+	// then terminate it with SIGKILL (ungraceful OS crash).
+	claimDeadline := time.Now().Add(15 * time.Second)
+	for {
+		var running int
+		if scanErr := appPool.QueryRow(
+			ctx,
+			"SELECT count(*) FROM river.river_job WHERE kind = $1 AND args->>'source_id' = $2 AND state = 'running'",
+			queue.NormalizeRawEventKind,
+			sourceID.String(),
+		).Scan(&running); scanErr != nil {
+			t.Fatalf("poll running jobs: %v", scanErr)
+		}
+		if running >= 2 {
+			break
+		}
+		if time.Now().After(claimDeadline) {
+			t.Fatalf("timed out waiting for subprocess worker to claim jobs (running=%d)", running)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	if killErr := cmd.Process.Kill(); killErr != nil {
+		t.Fatalf("SIGKILL subprocess worker: %v", killErr)
+	}
+	waited.Store(true)
+	if waitErr := cmd.Wait(); waitErr == nil {
+		t.Fatal("expected non-nil exit error after SIGKILL of worker subprocess")
+	}
+
+	// Confirm jobs remain orphaned in 'running' state immediately after SIGKILL.
+	var strandedRunning int
+	if scanErr := appPool.QueryRow(
+		ctx,
+		"SELECT count(*) FROM river.river_job WHERE kind = $1 AND args->>'source_id' = $2 AND state = 'running'",
+		queue.NormalizeRawEventKind,
+		sourceID.String(),
+	).Scan(&strandedRunning); scanErr != nil {
+		t.Fatalf("count stranded running jobs: %v", scanErr)
+	}
+	if strandedRunning < 2 {
+		t.Fatalf("stranded running jobs after SIGKILL = %d, want >= 2", strandedRunning)
+	}
+
+	// 4. Wait past the shortened 2s stuck threshold, then start Recovery Worker #2 with a
+	// durable disk ledger of processed raw_event_ids so River's leader rescuer recovers
+	// every orphaned running job on its initial rescue tick.
+	time.Sleep(2200 * time.Millisecond)
+
+	durableLogPath := filepath.Join(t.TempDir(), "processed_raw_events.log")
+	var fileMu sync.Mutex
+	recordDurableCompletion := func(_ context.Context, args queue.NormalizeRawEventArgs) error {
+		if args.SourceID != sourceID {
+			return nil
+		}
+		fileMu.Lock()
+		defer fileMu.Unlock()
+		f, openErr := os.OpenFile(durableLogPath, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if openErr != nil {
+			return openErr
+		}
+		defer func() { _ = f.Close() }()
+		if _, writeErr := fmt.Fprintln(f, args.RawEventID.String()); writeErr != nil {
+			return writeErr
+		}
+		return f.Sync()
+	}
+
+	recoveryWorkers := river.NewWorkers()
+	river.AddWorker(recoveryWorkers, queue.NoopWorker{})
+	river.AddWorker(recoveryWorkers, fastRetryNormalizeWorker{
+		base: queue.NormalizeRawEventWorker{Handler: recordDurableCompletion},
+	})
+
+	recoveryClient, err := queue.NewWorkerClient(appPool, recoveryWorkers, queue.Config{
+		Schema:               db.DefaultRiverSchema,
+		PollOnly:             true,
+		FetchPollInterval:    50 * time.Millisecond,
+		JobTimeout:           1 * time.Second,
+		RescueStuckJobsAfter: 2 * time.Second,
+		Queues: map[string]river.QueueConfig{
+			river.QueueDefault: {MaxWorkers: 8},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWorkerClient(recovery) error = %v", err)
+	}
+	if startErr := recoveryClient.Start(ctx); startErr != nil {
+		t.Fatalf("recoveryClient.Start() error = %v", startErr)
+	}
+	t.Cleanup(func() {
+		stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if stopErr := recoveryClient.Stop(stopCtx); stopErr != nil {
+			t.Errorf("recoveryClient.Stop() error = %v", stopErr)
+		}
+	})
+
+	// 5. Wait for River to rescue the SIGKILL-orphaned running jobs and complete all 8 events.
+	rescueDeadline := time.Now().Add(45 * time.Second)
+	for {
+		var completed int
+		if scanErr := appPool.QueryRow(
+			ctx,
+			"SELECT count(*) FROM river.river_job WHERE kind = $1 AND args->>'source_id' = $2 AND state = 'completed'",
+			queue.NormalizeRawEventKind,
+			sourceID.String(),
+		).Scan(&completed); scanErr != nil {
+			t.Fatalf("poll recovered jobs: %v", scanErr)
+		}
+		if completed == totalEvents {
+			break
+		}
+		if time.Now().After(rescueDeadline) {
+			t.Fatalf("timed out waiting for River rescuer to recover SIGKILL-stranded jobs: completed=%d/%d", completed, totalEvents)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+
+	// 6. Reconcile every accepted raw_event_id against the durable disk completion log.
+	f, err := os.Open(durableLogPath)
+	if err != nil {
+		t.Fatalf("open durable completion log: %v", err)
+	}
+	defer func() { _ = f.Close() }()
+
+	reconciled := make(map[uuid.UUID]struct{}, totalEvents)
+	scanner := bufio.NewScanner(f)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" {
+			continue
+		}
+		id, parseErr := uuid.Parse(line)
+		if parseErr != nil {
+			t.Fatalf("parse durable completion id %q: %v", line, parseErr)
+		}
+		reconciled[id] = struct{}{}
+	}
+	if err := scanner.Err(); err != nil {
+		t.Fatalf("scan durable completion log: %v", err)
+	}
+
+	if len(reconciled) != len(acceptedIDs) {
+		t.Fatalf("reconciled durable completions = %d, want %d", len(reconciled), len(acceptedIDs))
+	}
+	for id := range acceptedIDs {
+		if _, ok := reconciled[id]; !ok {
+			t.Fatalf("accepted raw_event_id %s missing from durable completion log after SIGKILL recovery", id)
+		}
 	}
 }

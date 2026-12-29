@@ -16,6 +16,7 @@ func newOpenAPICmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "openapi",
 		Short: "Export the Huma-generated OpenAPI 3.1 specification as JSON",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			srv := api.New(api.Options{})
 			spec, err := srv.OpenAPIJSON()

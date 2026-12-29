@@ -16,7 +16,10 @@ import (
 )
 
 func newMigrateCmd(rootOpts *rootOptions) *cobra.Command {
-	var migrationsDir string
+	var (
+		migrationsDir    string
+		allowDestructive bool
+	)
 
 	migrateCmd := &cobra.Command{
 		Use:   "migrate",
@@ -27,6 +30,7 @@ func newMigrateCmd(rootOpts *rootOptions) *cobra.Command {
 	upCmd := &cobra.Command{
 		Use:   "up",
 		Short: "Apply all pending goose application and River queue migrations",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, logger, err := loadConfigAndLogger(rootOpts, cmd.ErrOrStderr())
 			if err != nil {
@@ -54,6 +58,10 @@ func newMigrateCmd(rootOpts *rootOptions) *cobra.Command {
 			}
 			defer pool.Close()
 
+			if roleErr := db.VerifyMigratorRole(ctx, pool); roleErr != nil {
+				return fmt.Errorf("verify migrator role: %w", roleErr)
+			}
+
 			if err := db.MigrateUp(ctx, pool, db.MigrateOptions{
 				MigrationsFS: migrationsFS,
 				RiverSchema:  cfg.RiverSchema,
@@ -73,6 +81,7 @@ func newMigrateCmd(rootOpts *rootOptions) *cobra.Command {
 	downCmd := &cobra.Command{
 		Use:   "down",
 		Short: "Roll back the most recently applied goose application migration",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, logger, err := loadConfigAndLogger(rootOpts, cmd.ErrOrStderr())
 			if err != nil {
@@ -100,7 +109,13 @@ func newMigrateCmd(rootOpts *rootOptions) *cobra.Command {
 			}
 			defer pool.Close()
 
-			if err := db.MigrateDown(ctx, pool, migrationsFS); err != nil {
+			if roleErr := db.VerifyMigratorRole(ctx, pool); roleErr != nil {
+				return fmt.Errorf("verify migrator role: %w", roleErr)
+			}
+
+			if err := db.MigrateDownWithOptions(ctx, pool, migrationsFS, db.MigrateDownOptions{
+				AllowDestructive: allowDestructive,
+			}); err != nil {
 				return err
 			}
 
@@ -108,6 +123,7 @@ func newMigrateCmd(rootOpts *rootOptions) *cobra.Command {
 			return nil
 		},
 	}
+	downCmd.Flags().BoolVar(&allowDestructive, "allow-destructive", false, "Allow rolling back the initial schema migration (drops all application tables)")
 
 	migrateCmd.AddCommand(upCmd, downCmd)
 	return migrateCmd
@@ -120,7 +136,15 @@ func resolveMigrationsFS(dir string) (fs.FS, string, error) {
 	if err := validateMigrationsDir(dir); err != nil {
 		return nil, "", err
 	}
-	return os.DirFS(dir), dir, nil
+	dirFS := os.DirFS(dir)
+	hasSQL, err := db.HasSQLMigrations(dirFS)
+	if err != nil {
+		return nil, "", err
+	}
+	if !hasSQL {
+		return nil, "", fmt.Errorf("migrations directory %q: %w", dir, db.ErrNoSQLMigrations)
+	}
+	return dirFS, dir, nil
 }
 
 func validateMigrationsDir(dir string) error {

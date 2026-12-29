@@ -95,3 +95,15 @@ RETURNING
   secondary_key_version,
   secret_rotated_at,
   updated_at;
+
+-- name: CheckSourceForIngest :one
+SELECT
+  s.status,
+  s.key_version,
+  s.secondary_key_version,
+  s.replay_window_seconds,
+  s.updated_at,
+  t.status AS tenant_status
+FROM public.sources s
+INNER JOIN public.tenants t ON t.id = s.tenant_id
+WHERE s.id = $1;

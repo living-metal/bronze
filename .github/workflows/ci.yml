@@ -155,11 +155,11 @@ jobs:
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres_ci_password
-          POSTGRES_DB: bronze
+          POSTGRES_DB: bronze_test
         ports:
           - 5432:5432
         options: >-
-          --health-cmd="pg_isready -h 127.0.0.1 -U postgres -d bronze"
+          --health-cmd="pg_isready -h 127.0.0.1 -U postgres -d bronze_test"
           --health-interval=5s
           --health-timeout=5s
           --health-retries=10
@@ -179,12 +179,13 @@ jobs:
         run: |
           set -euo pipefail
           command -v psql >/dev/null || (sudo apt-get update && sudo apt-get install -y --no-install-recommends postgresql-client)
-          psql -h 127.0.0.1 -p 5432 -U postgres -d bronze -v ON_ERROR_STOP=1 \
+          psql -h 127.0.0.1 -p 5432 -U postgres -d bronze_test -v ON_ERROR_STOP=1 \
             -f docker/postgres/init/01-init-roles.sql
 
       - name: Verify role separation invariants
         env:
           PGPASSWORD: postgres_ci_password
+          PGDATABASE: bronze_test
         run: ./scripts/verify-pg-roles.sh
 
       - name: Run bronze_app RLS integration tests
@@ -230,7 +231,7 @@ jobs:
         run: |
           set -euo pipefail
           actionlint
-          shellcheck scripts/*.sh
+          shellcheck scripts/*.sh docker/postgres/init/*.sh
           mise trust
           mise lock --check --platform macos-arm64,macos-x64,linux-x64,linux-arm64
 

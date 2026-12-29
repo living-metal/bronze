@@ -11,6 +11,7 @@ import (
 )
 
 type Querier interface {
+	CheckSourceForIngest(ctx context.Context, id uuid.UUID) (CheckSourceForIngestRow, error)
 	ClearSecondarySourceSecret(ctx context.Context, id uuid.UUID) (ClearSecondarySourceSecretRow, error)
 	CreateAPIKey(ctx context.Context, arg CreateAPIKeyParams) (CreateAPIKeyRow, error)
 	CreateSource(ctx context.Context, arg CreateSourceParams) (CreateSourceRow, error)

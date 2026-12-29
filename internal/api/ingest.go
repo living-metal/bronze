@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net/http"
 	"reflect"
+	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/go-chi/chi/v5"
@@ -18,8 +19,11 @@ import (
 )
 
 const (
-	defaultMaxIngestBodyBytes int64 = 1 << 20 // 1 MiB
-	pausedRetryAfterSeconds         = "60"
+	defaultMaxIngestBodyBytes  int64 = 1 << 20 // 1 MiB
+	defaultMaxConcurrentIngest       = 128
+	defaultIngestTimeout             = 5 * time.Second
+	pausedRetryAfterSeconds          = "60"
+	backpressureRetryAfter           = "1"
 )
 
 // Ingester verifies and atomically persists a raw inbound webhook payload.
@@ -27,19 +31,27 @@ type Ingester interface {
 	Ingest(ctx context.Context, sourceID uuid.UUID, headers http.Header, rawBody []byte) (ingest.Result, error)
 }
 
-func (s *Server) registerIngestRoute(ingester Ingester, maxBodyBytes int64) {
+func (s *Server) registerIngestRoute(ingester Ingester, maxBodyBytes int64, maxConcurrent int, ingestTimeout time.Duration) {
 	if maxBodyBytes <= 0 {
 		maxBodyBytes = defaultMaxIngestBodyBytes
+	}
+	if maxConcurrent <= 0 {
+		maxConcurrent = defaultMaxConcurrentIngest
+	}
+	if ingestTimeout <= 0 {
+		ingestTimeout = defaultIngestTimeout
 	}
 
 	// Mount directly on plain chi (outside Huma's JSON binder) so HMAC verification
 	// inspects exact wire bytes and oversized bodies fail with 413 via MaxBytesReader.
-	s.Router.Post("/v1/ingest/{source_id}", handleIngest(ingester, maxBodyBytes))
+	s.Router.Post("/v1/ingest/{source_id}", handleIngest(ingester, maxBodyBytes, maxConcurrent, ingestTimeout))
 
 	s.registerIngestOpenAPI()
 }
 
-func handleIngest(ingester Ingester, maxBodyBytes int64) http.HandlerFunc {
+func handleIngest(ingester Ingester, maxBodyBytes int64, maxConcurrent int, ingestTimeout time.Duration) http.HandlerFunc {
+	sem := make(chan struct{}, maxConcurrent)
+
 	return func(w http.ResponseWriter, r *http.Request) {
 		ctx := r.Context()
 		logger := logging.FromContext(ctx)
@@ -56,6 +68,17 @@ func handleIngest(ingester Ingester, maxBodyBytes int64) http.HandlerFunc {
 			return
 		}
 
+		// Bound concurrent in-flight ingestion BEFORE buffering the request body into memory
+		// so database stalls shed excess load with retryable 503 instead of exhausting RAM.
+		select {
+		case sem <- struct{}{}:
+			defer func() { <-sem }()
+		default:
+			w.Header().Set("Retry-After", backpressureRetryAfter)
+			writeProblem(w, logger, http.StatusServiceUnavailable, "Service Unavailable", "ingestion capacity temporarily exhausted")
+			return
+		}
+
 		r.Body = http.MaxBytesReader(w, r.Body, maxBodyBytes)
 		rawBody, err := io.ReadAll(r.Body)
 		if err != nil {
@@ -68,7 +91,10 @@ func handleIngest(ingester Ingester, maxBodyBytes int64) http.HandlerFunc {
 			return
 		}
 
-		result, err := ingester.Ingest(ctx, sourceID, r.Header, rawBody)
+		ingestCtx, cancel := context.WithTimeout(ctx, ingestTimeout)
+		defer cancel()
+
+		result, err := ingester.Ingest(ingestCtx, sourceID, r.Header, rawBody)
 		if err != nil {
 			writeIngestError(w, logger, err)
 			return
@@ -89,6 +115,9 @@ func writeIngestError(w http.ResponseWriter, logger *slog.Logger, err error) {
 	case errors.Is(err, ingest.ErrSourcePaused):
 		w.Header().Set("Retry-After", pausedRetryAfterSeconds)
 		writeProblem(w, logger, http.StatusServiceUnavailable, "Service Unavailable", "webhook source is temporarily paused")
+	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, ingest.ErrStaleSourceRevision):
+		w.Header().Set("Retry-After", backpressureRetryAfter)
+		writeProblem(w, logger, http.StatusServiceUnavailable, "Service Unavailable", "webhook ingestion temporarily unavailable; retry shortly")
 	case errors.Is(err, ingest.ErrTimestampExpired):
 		writeProblem(w, logger, http.StatusUnauthorized, "Unauthorized", "webhook timestamp is outside replay tolerance")
 	case errors.Is(err, ingest.ErrInvalidSignature):

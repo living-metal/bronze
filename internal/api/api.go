@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humachi"
@@ -23,8 +24,8 @@ const (
 	APIVersion = "0.1.0"
 )
 
-// ReadinessChecker verifies whether backend dependencies (e.g. PostgreSQL, optional Valkey/Redis)
-// are ready to serve traffic.
+// ReadinessChecker verifies whether required runtime dependencies (PostgreSQL schema,
+// role privileges and encryption keyring) are ready to serve traffic.
 type ReadinessChecker interface {
 	Ready(ctx context.Context) error
 }
@@ -39,11 +40,13 @@ func (f ReadinessCheckFunc) Ready(ctx context.Context) error {
 
 // Options configures the HTTP API server.
 type Options struct {
-	Logger             *slog.Logger
-	Readiness          ReadinessChecker
-	Ingester           Ingester
-	Authenticator      KeyAuthenticator
-	MaxIngestBodyBytes int64
+	Logger              *slog.Logger
+	Readiness           ReadinessChecker
+	Ingester            Ingester
+	Authenticator       KeyAuthenticator
+	MaxIngestBodyBytes  int64
+	MaxConcurrentIngest int
+	IngestTimeout       time.Duration
 }
 
 // Server wraps the chi router and Huma OpenAPI 3.1 instance.
@@ -88,7 +91,7 @@ func New(opts Options) *Server {
 	}
 
 	s.registerSystemRoutes(opts.Readiness)
-	s.registerIngestRoute(opts.Ingester, opts.MaxIngestBodyBytes)
+	s.registerIngestRoute(opts.Ingester, opts.MaxIngestBodyBytes, opts.MaxConcurrentIngest, opts.IngestTimeout)
 
 	return s
 }
@@ -112,7 +115,7 @@ func (s *Server) registerSystemRoutes(readiness ReadinessChecker) {
 		Method:      http.MethodGet,
 		Path:        "/readyz",
 		Summary:     "Readiness probe",
-		Description: "Verifies connectivity to required dependencies (PostgreSQL and optional Valkey/Redis) before accepting traffic.",
+		Description: "Verifies PostgreSQL connectivity, bronze_app role separation, required schema migrations and encryption keyring before accepting traffic.",
 		Tags:        []string{"system"},
 		Errors:      []int{http.StatusServiceUnavailable},
 	}, func(ctx context.Context, _ *struct{}) (*ReadyOutput, error) {

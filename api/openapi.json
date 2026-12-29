@@ -217,7 +217,7 @@
     },
     "/readyz": {
       "get": {
-        "description": "Verifies connectivity to required dependencies (PostgreSQL and optional Valkey/Redis) before accepting traffic.",
+        "description": "Verifies PostgreSQL connectivity, bronze_app role separation, required schema migrations and encryption keyring before accepting traffic.",
         "operationId": "get-readyz",
         "responses": {
           "200": {

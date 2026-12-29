@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/riverqueue/river"
 	"github.com/spf13/cobra"
 
 	"github.com/living-metal/bronze/internal/buildinfo"
@@ -40,6 +41,7 @@ func newWorkerCmd(rootOpts *rootOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "worker",
 		Short: "Start the bronze River background worker process",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			cfg, logger, err := loadConfigAndLogger(rootOpts, cmd.ErrOrStderr())
 			if err != nil {
@@ -72,14 +74,28 @@ func newWorkerCmd(rootOpts *rootOptions) *cobra.Command {
 			}
 			defer pool.Close()
 
+			if roleErr := db.VerifyAppRole(sigCtx, pool); roleErr != nil {
+				return fmt.Errorf("verify database role: %w", roleErr)
+			}
+
 			softStopTimeout, hardBudget := computeWorkerShutdownBudgets(cfg.ShutdownTimeout)
+			// In v0.1.0, NewDefaultWorkersWithLogger registers only system.noop.
+			// FetchOnlyKnownKinds + LeaderElectionDisabled ensure queued ingest.normalize_raw_event
+			// jobs stay durably available until v0.2.0 wires canonical normalization.
 			workers := queue.NewDefaultWorkersWithLogger(logger)
 
 			client, err := queue.NewWorkerClient(pool, workers, queue.Config{
-				Schema:          cfg.RiverSchema,
-				Logger:          logger,
-				PollOnly:        cfg.RiverPollOnly,
-				SoftStopTimeout: softStopTimeout,
+				Schema:                 cfg.RiverSchema,
+				Logger:                 logger,
+				PollOnly:               cfg.RiverPollOnly,
+				LeaderElectionDisabled: true,
+				FetchCooldown:          cfg.WorkerFetchCooldown,
+				JobTimeout:             cfg.WorkerJobTimeout,
+				RescueStuckJobsAfter:   cfg.WorkerRescueAfter,
+				SoftStopTimeout:        softStopTimeout,
+				Queues: map[string]river.QueueConfig{
+					river.QueueDefault: {MaxWorkers: cfg.WorkerMaxWorkers},
+				},
 			})
 			if err != nil {
 				return fmt.Errorf("init river worker client: %w", err)
@@ -89,6 +105,8 @@ func newWorkerCmd(rootOpts *rootOptions) *cobra.Command {
 				slog.String("version", buildinfo.Version),
 				slog.String("river_schema", cfg.RiverSchema),
 				slog.Bool("poll_only", cfg.RiverPollOnly),
+				slog.Int("max_workers", cfg.WorkerMaxWorkers),
+				slog.Duration("fetch_cooldown", cfg.WorkerFetchCooldown),
 			)
 
 			if err := client.Start(parentCtx); err != nil {

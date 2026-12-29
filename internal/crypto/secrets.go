@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/google/uuid"
@@ -88,6 +89,57 @@ func NewSingleKeyring(version int32, encodedKey string) (*Keyring, error) {
 	}
 	defer clear(raw)
 	return NewKeyring(version, map[int32][]byte{version: raw})
+}
+
+// NewKeyringFromConfig builds a multi-version Keyring from the active key and an
+// optional comma-separated list of previous keys formatted as "<version>:<encoded-key>".
+// Never includes raw key material in returned error messages.
+func NewKeyringFromConfig(activeVersion int32, activeEncodedKey, previousEncodedKeys string) (*Keyring, error) {
+	if activeVersion <= 0 {
+		return nil, errors.New("active key version must be positive")
+	}
+	activeRaw, err := ParseKeyMaterial(activeEncodedKey)
+	if err != nil {
+		return nil, fmt.Errorf("parse active encryption key (version %d): %w", activeVersion, err)
+	}
+
+	keys := map[int32][]byte{
+		activeVersion: activeRaw,
+	}
+	defer func() {
+		for _, raw := range keys {
+			clear(raw)
+		}
+	}()
+
+	trimmedPrev := strings.TrimSpace(previousEncodedKeys)
+	if trimmedPrev != "" {
+		for entry := range strings.SplitSeq(trimmedPrev, ",") {
+			entry = strings.TrimSpace(entry)
+			if entry == "" {
+				return nil, errors.New("previous encryption keys contain an empty entry")
+			}
+			verStr, rawEncoded, ok := strings.Cut(entry, ":")
+			if !ok {
+				return nil, errors.New("previous encryption keys must use '<version>:<key>' pairs")
+			}
+			ver64, parseErr := strconv.ParseInt(strings.TrimSpace(verStr), 10, 32)
+			if parseErr != nil || ver64 <= 0 {
+				return nil, errors.New("previous encryption key version must be a positive integer")
+			}
+			ver := int32(ver64)
+			if _, exists := keys[ver]; exists {
+				return nil, fmt.Errorf("duplicate encryption key version %d", ver)
+			}
+			rawKey, keyErr := ParseKeyMaterial(rawEncoded)
+			if keyErr != nil {
+				return nil, fmt.Errorf("parse previous encryption key (version %d): %w", ver, keyErr)
+			}
+			keys[ver] = rawKey
+		}
+	}
+
+	return NewKeyring(activeVersion, keys)
 }
 
 // ParseKeyMaterial decodes a 32-byte AES-256 key encoded as hex (64 chars) or

@@ -44,7 +44,7 @@ func TestSecretRedaction(t *testing.T) {
 	cfg.DatabaseURL = secret
 	cfg.MigratorDatabaseURL = Secret("postgres://bronze_migrator:synthetic_migrator_secret@localhost:5432/bronze")
 	cfg.EncryptionKey = Secret("synthetic_encryption_key_do_not_log")
-	cfg.RedisURL = Secret("redis://:synthetic_redis_secret@localhost:6379/0")
+	cfg.PreviousEncryptionKeys = Secret("1:synthetic_previous_key_do_not_log")
 
 	var structJSONBuf bytes.Buffer
 	slog.New(slog.NewJSONHandler(&structJSONBuf, nil)).Info("full config", slog.Any("config", cfg))
@@ -82,21 +82,28 @@ func TestLoadFromLookup(t *testing.T) {
 	t.Parallel()
 
 	env := map[string]string{
-		"BRONZE_HTTP_ADDR":               "127.0.0.1:9090",
-		"BRONZE_LOG_LEVEL":               "DEBUG",
-		"BRONZE_LOG_FORMAT":              "TEXT",
-		"BRONZE_DATABASE_URL":            "postgres://bronze_app:dev@127.0.0.1:5432/bronze",
-		"BRONZE_DB_SIMPLE_PROTOCOL":      "true",
-		"BRONZE_DB_MAX_CONNS":            "30",
-		"BRONZE_DB_MIN_CONNS":            "5",
-		"BRONZE_RIVER_SCHEMA":            "river_custom",
-		"BRONZE_RIVER_POLL_ONLY":         "true",
-		"BRONZE_HTTP_READ_TIMEOUT":       "20s",
-		"BRONZE_MAX_INGEST_BODY_BYTES":   "2097152",
-		"BRONZE_ENCRYPTION_KEY":          "synthetic_key_value",
-		"BRONZE_ENCRYPTION_KEY_VERSION":  "2",
-		"BRONZE_SOURCE_CACHE_TTL":        "90s",
-		"BRONZE_SOURCE_REFRESH_COOLDOWN": "10s",
+		"BRONZE_HTTP_ADDR":                "127.0.0.1:9090",
+		"BRONZE_LOG_LEVEL":                "DEBUG",
+		"BRONZE_LOG_FORMAT":               "TEXT",
+		"BRONZE_DATABASE_URL":             "postgres://bronze_app:dev@127.0.0.1:5432/bronze",
+		"BRONZE_DB_SIMPLE_PROTOCOL":       "true",
+		"BRONZE_DB_MAX_CONNS":             "30",
+		"BRONZE_DB_MIN_CONNS":             "5",
+		"BRONZE_RIVER_SCHEMA":             "river_custom",
+		"BRONZE_RIVER_POLL_ONLY":          "true",
+		"BRONZE_WORKER_MAX_WORKERS":       "250",
+		"BRONZE_WORKER_FETCH_COOLDOWN":    "15ms",
+		"BRONZE_WORKER_JOB_TIMEOUT":       "45s",
+		"BRONZE_WORKER_RESCUE_AFTER":      "3m",
+		"BRONZE_HTTP_READ_TIMEOUT":        "20s",
+		"BRONZE_MAX_INGEST_BODY_BYTES":    "2097152",
+		"BRONZE_MAX_CONCURRENT_INGEST":    "64",
+		"BRONZE_INGEST_TIMEOUT":           "4s",
+		"BRONZE_ENCRYPTION_KEY":           "synthetic_key_value",
+		"BRONZE_ENCRYPTION_KEY_VERSION":   "2",
+		"BRONZE_PREVIOUS_ENCRYPTION_KEYS": "1:synthetic_prev_key_value",
+		"BRONZE_SOURCE_CACHE_TTL":         "90s",
+		"BRONZE_SOURCE_REFRESH_COOLDOWN":  "10s",
 	}
 
 	cfg, err := Load(func(k string) (string, bool) {
@@ -122,14 +129,17 @@ func TestLoadFromLookup(t *testing.T) {
 	if cfg.RiverSchema != "river_custom" {
 		t.Errorf("RiverSchema = %q, want %q", cfg.RiverSchema, "river_custom")
 	}
-	if cfg.ReadTimeout != 20*time.Second {
-		t.Errorf("ReadTimeout = %v, want 20s", cfg.ReadTimeout)
+	if cfg.WorkerMaxWorkers != 250 || cfg.WorkerFetchCooldown != 15*time.Millisecond || cfg.WorkerJobTimeout != 45*time.Second || cfg.WorkerRescueAfter != 3*time.Minute {
+		t.Errorf("worker config = (%d, %v, %v, %v)", cfg.WorkerMaxWorkers, cfg.WorkerFetchCooldown, cfg.WorkerJobTimeout, cfg.WorkerRescueAfter)
+	}
+	if cfg.ReadTimeout != 20*time.Second || cfg.MaxConcurrentIngest != 64 || cfg.IngestTimeout != 4*time.Second {
+		t.Errorf("ingest/http config = (%v, %d, %v)", cfg.ReadTimeout, cfg.MaxConcurrentIngest, cfg.IngestTimeout)
 	}
 	if cfg.MaxIngestBodyBytes != 2097152 {
 		t.Errorf("MaxIngestBodyBytes = %d, want 2097152", cfg.MaxIngestBodyBytes)
 	}
-	if cfg.EncryptionKey.Value() != "synthetic_key_value" || cfg.EncryptionKeyVersion != 2 {
-		t.Errorf("encryption config = (empty=%v, version=%d), want (false, 2)", cfg.EncryptionKey.IsEmpty(), cfg.EncryptionKeyVersion)
+	if cfg.EncryptionKey.Value() != "synthetic_key_value" || cfg.EncryptionKeyVersion != 2 || cfg.PreviousEncryptionKeys.Value() != "1:synthetic_prev_key_value" {
+		t.Errorf("encryption config = (empty=%v, version=%d, prevEmpty=%v)", cfg.EncryptionKey.IsEmpty(), cfg.EncryptionKeyVersion, cfg.PreviousEncryptionKeys.IsEmpty())
 	}
 	if cfg.SourceCacheTTL != 90*time.Second || cfg.SourceRefreshCooldown != 10*time.Second {
 		t.Errorf("cache durations = (%v, %v), want (90s, 10s)", cfg.SourceCacheTTL, cfg.SourceRefreshCooldown)
@@ -154,6 +164,11 @@ func TestLoadValidationErrors(t *testing.T) {
 		{name: "non-positive encryption key version", env: map[string]string{"BRONZE_ENCRYPTION_KEY_VERSION": "0"}},
 		{name: "non-positive source cache ttl", env: map[string]string{"BRONZE_SOURCE_CACHE_TTL": "0s"}},
 		{name: "negative source refresh cooldown", env: map[string]string{"BRONZE_SOURCE_REFRESH_COOLDOWN": "-1s"}},
+		{name: "non-positive max concurrent ingest", env: map[string]string{"BRONZE_MAX_CONCURRENT_INGEST": "0"}},
+		{name: "non-positive ingest timeout", env: map[string]string{"BRONZE_INGEST_TIMEOUT": "0s"}},
+		{name: "non-positive worker max workers", env: map[string]string{"BRONZE_WORKER_MAX_WORKERS": "0"}},
+		{name: "non-positive worker fetch cooldown", env: map[string]string{"BRONZE_WORKER_FETCH_COOLDOWN": "0s"}},
+		{name: "rescue after not greater than job timeout", env: map[string]string{"BRONZE_WORKER_JOB_TIMEOUT": "2m", "BRONZE_WORKER_RESCUE_AFTER": "2m"}},
 	}
 
 	for _, tc := range cases {

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 
@@ -19,33 +21,32 @@ import (
 const (
 	// RequestIDHeader is the canonical HTTP correlation header accepted and echoed on responses.
 	RequestIDHeader = "X-Request-Id"
-	maxRequestIDLen = 128
+	canonicalUUID   = 36
 )
 
-func isValidRequestID(s string) bool {
-	if s == "" || len(s) > maxRequestIDLen {
-		return false
-	}
-	for i := range len(s) {
-		c := s[i]
-		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
-		isSafePunct := c == '-' || c == '_' || c == '.' || c == ':' || c == '/'
-		if !isAlphaNum && !isSafePunct {
-			return false
-		}
-	}
-	return true
-}
-
+// resolveRequestID accepts a caller-provided X-Request-Id only when it is a
+// canonical 36-character UUID, preventing accidental credentials (such as API
+// keys) or customer PII from entering structured logs, raw_events or River jobs.
 func resolveRequestID(r *http.Request) string {
 	candidate := strings.TrimSpace(r.Header.Get(RequestIDHeader))
-	if isValidRequestID(candidate) {
-		return candidate
+	if len(candidate) == canonicalUUID {
+		if parsed, err := uuid.Parse(candidate); err == nil {
+			return parsed.String()
+		}
 	}
 	if id, err := uuid.NewV7(); err == nil {
 		return id.String()
 	}
 	return uuid.New().String()
+}
+
+func safeRoutePattern(ctx context.Context) string {
+	if rctx := chi.RouteContext(ctx); rctx != nil {
+		if pattern := rctx.RoutePattern(); pattern != "" {
+			return pattern
+		}
+	}
+	return "<unmatched>"
 }
 
 func panicSite() string {
@@ -86,13 +87,14 @@ func requestContextAndLoggingMiddleware(base *slog.Logger) func(http.Handler) ht
 			ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
 
 			defer func() {
+				route := safeRoutePattern(ctx)
 				if rvr := recover(); rvr != nil {
 					if err, ok := rvr.(error); ok && errors.Is(err, http.ErrAbortHandler) {
 						panic(http.ErrAbortHandler)
 					}
 					reqLogger.ErrorContext(ctx, "http handler panicked",
 						slog.String("method", r.Method),
-						slog.String("path", r.URL.Path),
+						slog.String("route", route),
 						slog.String("panic_type", fmt.Sprintf("%T", rvr)),
 						slog.String("panic_site", panicSite()),
 					)
@@ -108,7 +110,7 @@ func requestContextAndLoggingMiddleware(base *slog.Logger) func(http.Handler) ht
 
 				reqLogger.InfoContext(ctx, "http request completed",
 					slog.String("method", r.Method),
-					slog.String("path", r.URL.Path),
+					slog.String("route", route),
 					slog.Int("status", status),
 					slog.Int("bytes", ww.BytesWritten()),
 					slog.Duration("duration", time.Since(start)),
