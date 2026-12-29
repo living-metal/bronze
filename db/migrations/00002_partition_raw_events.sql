@@ -64,7 +64,7 @@ BEGIN
     );
     EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC', v_name);
     EXECUTE format(
-      'CREATE TRIGGER trg_%I_no_truncate BEFORE TRUNCATE ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION public.prevent_append_only_mutation()',
+      'CREATE TRIGGER trg_%I_append_only_stmt BEFORE UPDATE OR DELETE OR TRUNCATE ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION public.prevent_append_only_mutation()',
       v_name,
       v_name
     );
@@ -114,6 +114,14 @@ FROM public.raw_events_legacy;
 
 DROP TABLE public.raw_events_legacy;
 
+-- Statement-level BEFORE UPDATE/DELETE/TRUNCATE triggers block any mutation statement
+-- immediately (even 0-row statements under FORCE ROW LEVEL SECURITY) on the parent,
+-- default partition and each monthly child partition created by ensure_raw_events_partition.
+CREATE TRIGGER trg_raw_events_append_only_stmt
+  BEFORE UPDATE OR DELETE OR TRUNCATE ON public.raw_events
+  FOR EACH STATEMENT
+  EXECUTE FUNCTION public.prevent_append_only_mutation();
+
 -- Row-level BEFORE UPDATE/DELETE triggers on a partitioned parent automatically clone
 -- onto all existing and future child partitions in PostgreSQL 16+.
 CREATE TRIGGER trg_raw_events_append_only_row
@@ -121,15 +129,8 @@ CREATE TRIGGER trg_raw_events_append_only_row
   FOR EACH ROW
   EXECUTE FUNCTION public.prevent_append_only_mutation();
 
--- Statement-level BEFORE TRUNCATE triggers are attached on the parent, default partition
--- and each monthly child partition created by ensure_raw_events_partition.
-CREATE TRIGGER trg_raw_events_no_truncate
-  BEFORE TRUNCATE ON public.raw_events
-  FOR EACH STATEMENT
-  EXECUTE FUNCTION public.prevent_append_only_mutation();
-
-CREATE TRIGGER trg_raw_events_default_no_truncate
-  BEFORE TRUNCATE ON public.raw_events_default
+CREATE TRIGGER trg_raw_events_default_append_only_stmt
+  BEFORE UPDATE OR DELETE OR TRUNCATE ON public.raw_events_default
   FOR EACH STATEMENT
   EXECUTE FUNCTION public.prevent_append_only_mutation();
 
