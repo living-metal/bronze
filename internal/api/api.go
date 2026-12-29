@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/living-metal/bronze/internal/config"
+	"github.com/living-metal/bronze/internal/ledger"
 	"github.com/living-metal/bronze/internal/logging"
 )
 
@@ -21,7 +22,7 @@ const (
 	// APITitle is the OpenAPI 3.1 document title.
 	APITitle = "Bronze API"
 	// APIVersion is the stable OpenAPI specification version.
-	APIVersion = "0.1.0"
+	APIVersion = "0.2.0"
 )
 
 // ReadinessChecker verifies whether required runtime dependencies (PostgreSQL schema,
@@ -44,6 +45,7 @@ type Options struct {
 	Readiness           ReadinessChecker
 	Ingester            Ingester
 	Authenticator       KeyAuthenticator
+	Ledger              ledger.QueryStore
 	MaxIngestBodyBytes  int64
 	MaxConcurrentIngest int
 	IngestTimeout       time.Duration
@@ -92,6 +94,7 @@ func New(opts Options) *Server {
 
 	s.registerSystemRoutes(opts.Readiness)
 	s.registerIngestRoute(opts.Ingester, opts.MaxIngestBodyBytes, opts.MaxConcurrentIngest, opts.IngestTimeout)
+	s.registerLedgerRoutes(opts.Ledger)
 
 	return s
 }

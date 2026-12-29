@@ -91,7 +91,7 @@ func TestLoadFromLookup(t *testing.T) {
 		"BRONZE_DB_MIN_CONNS":             "5",
 		"BRONZE_RIVER_SCHEMA":             "river_custom",
 		"BRONZE_RIVER_POLL_ONLY":          "true",
-		"BRONZE_WORKER_MAX_WORKERS":       "250",
+		"BRONZE_WORKER_MAX_WORKERS":       "26",
 		"BRONZE_WORKER_FETCH_COOLDOWN":    "15ms",
 		"BRONZE_WORKER_JOB_TIMEOUT":       "45s",
 		"BRONZE_WORKER_RESCUE_AFTER":      "3m",
@@ -129,7 +129,7 @@ func TestLoadFromLookup(t *testing.T) {
 	if cfg.RiverSchema != "river_custom" {
 		t.Errorf("RiverSchema = %q, want %q", cfg.RiverSchema, "river_custom")
 	}
-	if cfg.WorkerMaxWorkers != 250 || cfg.WorkerFetchCooldown != 15*time.Millisecond || cfg.WorkerJobTimeout != 45*time.Second || cfg.WorkerRescueAfter != 3*time.Minute {
+	if cfg.WorkerMaxWorkers != 26 || cfg.WorkerFetchCooldown != 15*time.Millisecond || cfg.WorkerJobTimeout != 45*time.Second || cfg.WorkerRescueAfter != 3*time.Minute {
 		t.Errorf("worker config = (%d, %v, %v, %v)", cfg.WorkerMaxWorkers, cfg.WorkerFetchCooldown, cfg.WorkerJobTimeout, cfg.WorkerRescueAfter)
 	}
 	if cfg.ReadTimeout != 20*time.Second || cfg.MaxConcurrentIngest != 64 || cfg.IngestTimeout != 4*time.Second {
@@ -143,6 +143,43 @@ func TestLoadFromLookup(t *testing.T) {
 	}
 	if cfg.SourceCacheTTL != 90*time.Second || cfg.SourceRefreshCooldown != 10*time.Second {
 		t.Errorf("cache durations = (%v, %v), want (90s, 10s)", cfg.SourceCacheTTL, cfg.SourceRefreshCooldown)
+	}
+}
+
+func TestLoadPoolSizing(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name        string
+		env         map[string]string
+		wantConns   int32
+		wantWorkers int
+	}{
+		{name: "defaults", wantConns: 50, wantWorkers: 32},
+		{name: "default workers shrink to fit a small pool", env: map[string]string{"BRONZE_DB_MAX_CONNS": "20"}, wantConns: 20, wantWorkers: 16},
+		{name: "tiny pool keeps one worker", env: map[string]string{"BRONZE_DB_MAX_CONNS": "2"}, wantConns: 2, wantWorkers: 1},
+		{name: "explicit workers at the limit", env: map[string]string{"BRONZE_WORKER_MAX_WORKERS": "46"}, wantConns: 50, wantWorkers: 46},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := Load(func(k string) (string, bool) {
+				v, ok := tc.env[k]
+				return v, ok
+			})
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.DBMaxConns != tc.wantConns || cfg.WorkerMaxWorkers != tc.wantWorkers {
+				t.Fatalf("(DBMaxConns, WorkerMaxWorkers) = (%d, %d), want (%d, %d)", cfg.DBMaxConns, cfg.WorkerMaxWorkers, tc.wantConns, tc.wantWorkers)
+			}
+			if cfg.WorkerFetchCooldown != 5*time.Millisecond {
+				t.Fatalf("WorkerFetchCooldown = %v, want 5ms", cfg.WorkerFetchCooldown)
+			}
+			if cfg.DBMinConns != 2 || cfg.MaxConcurrentIngest != 256 {
+				t.Fatalf("(DBMinConns, MaxConcurrentIngest) = (%d, %d), want (2, 256)", cfg.DBMinConns, cfg.MaxConcurrentIngest)
+			}
+		})
 	}
 }
 
@@ -167,6 +204,8 @@ func TestLoadValidationErrors(t *testing.T) {
 		{name: "non-positive max concurrent ingest", env: map[string]string{"BRONZE_MAX_CONCURRENT_INGEST": "0"}},
 		{name: "non-positive ingest timeout", env: map[string]string{"BRONZE_INGEST_TIMEOUT": "0s"}},
 		{name: "non-positive worker max workers", env: map[string]string{"BRONZE_WORKER_MAX_WORKERS": "0"}},
+		{name: "worker max workers starves default pool", env: map[string]string{"BRONZE_WORKER_MAX_WORKERS": "47"}},
+		{name: "worker max workers starves configured pool", env: map[string]string{"BRONZE_DB_MAX_CONNS": "30", "BRONZE_WORKER_MAX_WORKERS": "27"}},
 		{name: "non-positive worker fetch cooldown", env: map[string]string{"BRONZE_WORKER_FETCH_COOLDOWN": "0s"}},
 		{name: "rescue after not greater than job timeout", env: map[string]string{"BRONZE_WORKER_JOB_TIMEOUT": "2m", "BRONZE_WORKER_RESCUE_AFTER": "2m"}},
 	}

@@ -6,7 +6,7 @@
 
 The provider sent the sale twice. Billing returned HTTP 503 on the first attempt. Bronze separates the receipt history from each delivery attempt.
 
-> Status: v0.1.0 transactional webhook ingestion, PostgreSQL 16+ tenant RLS schema and River queue foundation (earlier prototype archived at [living-metal/bronze-archive](https://github.com/living-metal/bronze-archive)). See [BRIEF.md](BRIEF.md) for scope and milestones, [docs/implementation.md](docs/implementation.md) for proposed developer surfaces and [docs/ci-cd.md](docs/ci-cd.md) for CI/CD and release practices.
+> Status: v0.2.0 transactional webhook ingestion, canonical event normalization, PostgreSQL 16+ tenant RLS schema and River queue (earlier prototype archived at [living-metal/bronze-archive](https://github.com/living-metal/bronze-archive)). See [BRIEF.md](BRIEF.md) for scope and milestones, [docs/implementation.md](docs/implementation.md) for proposed developer surfaces and [docs/ci-cd.md](docs/ci-cd.md) for CI/CD and release practices.
 
 ## Quick start
 
@@ -49,10 +49,13 @@ set -a && source .env && set +a
 ./bin/bronze worker
 ```
 
-> **v0.1.0 scope notes:**
+> **v0.2.0 scope notes:**
 > - **Migrations connection:** `bronze migrate up` and `bronze migrate down` serialize operations with PostgreSQL session advisory locks, so `BRONZE_MIGRATOR_DATABASE_URL` must connect directly to PostgreSQL or through session-mode pooling (not PgBouncer transaction pooling).
-> - **Source provisioning:** Administrative tenant/source CLI and HTTP endpoints land in v0.2.0. To test end-to-end ingestion against local Postgres in v0.1.0, run `mise exec -- make test-rls` (which provisions synthetic tenants and AES-256-GCM encrypted sources via `internal/crypto` + `internal/db/sqlcgen`).
-> - **Worker behavior:** `bronze worker` runs with `FetchOnlyKnownKinds` enabled and intentionally does **not** consume `ingest.normalize_raw_event` jobs yet; queued normalization jobs stay durably `available` in `river.river_job` until v0.2.0 wires canonical normalization.
+> - **Source provisioning:** There are no administrative tenant/source CLI commands or HTTP endpoints yet. To test end-to-end ingestion against local Postgres, run `mise exec -- make test-rls` (which provisions synthetic tenants and AES-256-GCM encrypted sources via `internal/crypto` + `internal/db/sqlcgen`).
+> - **Worker behavior:** `bronze worker` consumes queued `ingest.normalize_raw_event` jobs and normalizes each receipt into `canonical_events`, `ledger_entries` and `transactions` in one database transaction.
+> - **Connection budget:** Each `serve` and `worker` process opens up to `BRONZE_DB_MAX_CONNS` connections (default 50). `BRONZE_WORKER_MAX_WORKERS` (default 32) must stay at least 4 below that limit. PostgreSQL defaults to `max_connections=100`, so raise it or lower the pool size before running both processes at full load.
+> - **Worker sizing:** One default worker falls behind while ingest runs at a sustained 2,000 webhooks per second. For that load, run two `bronze worker` processes, or one with `BRONZE_WORKER_MAX_WORKERS=96` and `BRONZE_DB_MAX_CONNS=100`. Both kept up in a single-laptop test, so measure on your own hardware. With one `serve` process, either setup opens up to 150 connections, so raise `max_connections` first. A backlog delays statuses and exports but loses no events.
+> - **Custom HMAC mappings:** When `mapping.entry_type` and `mapping.entry_type_map` are omitted, `refund.*` and `payment.refunded` infer `refund`, `payment.returned` infers a returned incoming `settlement` and other non-reversed debits infer outgoing `transfer`. A settled `payment.captured` counts as a sale. If the provider also sends a settled `payment.succeeded` for the same order, set `entry_type_map: {"payment.captured": "capture"}` (using the provider's original event name as the key, for example `{"CAPTURED": "capture"}` if renamed through `event_type_map`). If a completed refund has another event name and no debit direction, map it with `event_type_map` (for example `{"refund.completed": "refund.succeeded"}`). Map returns of outgoing payments to `transfer` with `direction: credit` and `status: reversed` (using `status_map` if the provider sends another status) so they reverse the outgoing transfer rather than exporting as returned sales.
 
 ### Master-key rotation
 
@@ -68,7 +71,7 @@ If receipts ever spill into `public.raw_events_default` for a month without a de
 SELECT public.split_raw_events_default_partition('2026-03-01 00:00:00+00'::timestamptz);
 ```
 
-This acquires an `ACCESS EXCLUSIVE` lock inside a single transaction, stages and moves matching rows out of `public.raw_events_default`, creates the monthly child partition, verifies exact row counts and restores `FORCE ROW LEVEL SECURITY` and append-only triggers on both partitions.
+This acquires `ACCESS EXCLUSIVE` locks on `public.raw_events` and `public.canonical_events` inside a single transaction, stages and moves matching rows out of `public.raw_events_default`, creates the monthly child partition, verifies exact row counts, revalidates the foreign key from `public.canonical_events` and restores `FORCE ROW LEVEL SECURITY` and append-only triggers on both partitions. Ingestion and normalization wait until it commits. Revalidation time grows with the size of `public.canonical_events`.
 
 ### Container usage
 

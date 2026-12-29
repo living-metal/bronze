@@ -8,7 +8,7 @@ import (
 	"github.com/riverqueue/river"
 )
 
-func TestNewDefaultWorkers(t *testing.T) {
+func TestNewWorkers(t *testing.T) {
 	t.Parallel()
 
 	if got := (NoopJobArgs{}).Kind(); got != NoopJobKind {
@@ -18,9 +18,9 @@ func TestNewDefaultWorkers(t *testing.T) {
 		t.Fatalf("NormalizeRawEventArgs.Kind() = %q, want %q", got, NormalizeRawEventKind)
 	}
 
-	workers := NewDefaultWorkers()
+	workers := NewWorkers(nil, nil)
 	if workers == nil {
-		t.Fatal("NewDefaultWorkers() returned nil")
+		t.Fatal("NewWorkers() returned nil")
 	}
 	if err := (NoopWorker{}).Work(t.Context(), &river.Job[NoopJobArgs]{}); err != nil {
 		t.Fatalf("NoopWorker.Work() error = %v", err)
@@ -50,7 +50,7 @@ func TestNewInsertOnlyConfig(t *testing.T) {
 func TestNewWorkerConfig(t *testing.T) {
 	t.Parallel()
 
-	workers := NewDefaultWorkers()
+	workers := NewWorkers(nil, nil)
 	cfg := NewWorkerConfig(workers, Config{
 		Schema:          "custom_river",
 		PollOnly:        true,
@@ -72,14 +72,17 @@ func TestNewWorkerConfig(t *testing.T) {
 	if !cfg.FetchOnlyKnownKinds {
 		t.Fatal("FetchOnlyKnownKinds = false, want true")
 	}
-	if cfg.FetchCooldown != DefaultFetchCooldown {
-		t.Fatalf("FetchCooldown = %v, want %v", cfg.FetchCooldown, DefaultFetchCooldown)
+	if cfg.FetchCooldown != 5*time.Millisecond {
+		t.Fatalf("FetchCooldown = %v, want 5ms", cfg.FetchCooldown)
 	}
 	if cfg.JobTimeout != DefaultJobTimeout || cfg.RescueStuckJobsAfter != DefaultRescueStuckJobsAfter {
 		t.Fatalf("timeouts = (%v, %v), want (%v, %v)", cfg.JobTimeout, cfg.RescueStuckJobsAfter, DefaultJobTimeout, DefaultRescueStuckJobsAfter)
 	}
-	if q, ok := cfg.Queues[river.QueueDefault]; !ok || q.MaxWorkers != DefaultQueueMaxWorkers || DefaultQueueMaxWorkers < 200 {
-		t.Fatalf("default queue config = (%#v, %v), want MaxWorkers=%d (>=200)", q, ok, DefaultQueueMaxWorkers)
+	if q, ok := cfg.Queues[river.QueueDefault]; !ok || q.MaxWorkers != 32 {
+		t.Fatalf("default queue config = (%#v, %v), want MaxWorkers=32", q, ok)
+	}
+	if cfg.ReindexerIndexNames == nil || len(cfg.ReindexerIndexNames) != 0 {
+		t.Fatalf("ReindexerIndexNames = %#v, want non-nil empty slice", cfg.ReindexerIndexNames)
 	}
 }
 
@@ -89,7 +92,7 @@ func TestClientValidation(t *testing.T) {
 	if _, err := NewInsertOnlyClient(nil, Config{}); err == nil {
 		t.Fatal("expected error for nil pool in NewInsertOnlyClient")
 	}
-	if _, err := NewWorkerClient(nil, NewDefaultWorkers(), Config{}); err == nil {
+	if _, err := NewWorkerClient(nil, NewWorkers(nil, nil), Config{}); err == nil {
 		t.Fatal("expected error for nil pool in NewWorkerClient")
 	}
 }

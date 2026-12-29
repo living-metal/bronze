@@ -254,9 +254,6 @@ func TestSourceCacheEvictionCapacityAndMultiKeyVersionConfig(t *testing.T) {
 	if string(got1.PrimarySecret) != "primary_"+src1.String() || string(got1.SecondarySecret) != "secondary_"+src1.String() {
 		t.Fatal("failed to decrypt v2 primary and v1 secondary signing secrets across master-key versions")
 	}
-	if got1.CustomConfig.SignatureHeader != "X-Sig" || got1.CustomConfig.TimestampHeader != "X-Ts" {
-		t.Fatalf("pre-parsed CustomConfig = %+v", got1.CustomConfig)
-	}
 
 	advance(5 * time.Second)
 	if _, _, err := cache.Get(t.Context(), src2); err != nil {

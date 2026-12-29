@@ -527,14 +527,14 @@ func TestZeroDropIntegration_DirectListenNotifyAndProductionWorkerSafety(t *test
 		t.Fatalf("logging.New() error = %v", err)
 	}
 
-	// 1. Verify production default worker (NewDefaultWorkersWithLogger + FetchOnlyKnownKinds)
+	// 1. Verify a worker without a normalize handler (NewWorkers(logger, nil) + FetchOnlyKnownKinds)
 	// does NOT silently consume or complete ingest.normalize_raw_event jobs inserted by API nodes!
 	insertClient, err := queue.NewInsertOnlyClient(appPool, queue.Config{Schema: db.DefaultRiverSchema})
 	if err != nil {
 		t.Fatalf("NewInsertOnlyClient() error = %v", err)
 	}
 
-	prodWorkers := queue.NewDefaultWorkersWithLogger(logger)
+	prodWorkers := queue.NewWorkers(logger, nil)
 	prodClient, err := queue.NewWorkerClient(appPool, prodWorkers, queue.Config{
 		Schema:                 db.DefaultRiverSchema,
 		Logger:                 logger,
