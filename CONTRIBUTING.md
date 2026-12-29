@@ -61,18 +61,24 @@ Examples:
 
 ## Local verification
 
-Install the Go toolchain (`go` matching `go.mod`, `golangci-lint` v2.16.0, `govulncheck`, `gitleaks`, `actionlint`, `shellcheck`) and run:
+Install [mise](https://mise.jdx.dev/) (version `2026.11.15` or newer), then install the locked toolchain (`mise.toml` + `mise.lock`) and run local CI checks:
 
 ```sh
-make ci
+mise trust
+make tools
+mise exec -- make ci
 ```
 
-To verify PostgreSQL role separation and database tests locally:
+If you have `mise activate` configured in your shell (or have Go and the pinned tools installed directly), run `make ci` without `mise exec --`. Note that `make tools` (`mise install --locked`) also checks inherited global or parent `mise` configurations; if you keep separate global tools, lock that scope or run `mise install` directly.
+
+After bumping a tool version in `go.mod` or `mise.toml`, regenerate the lockfile with `make tools-lock`, reconcile any matching version or SHA-256 checksum in `.github/workflows/ci.yml` and commit `mise.lock`.
+
+To verify PostgreSQL role separation and database tests locally (requires Docker and `psql`):
 
 ```sh
 make dev-up
-make verify-pg-roles
-make test-rls
+PGPASSWORD=postgres_dev_password make verify-pg-roles
+mise exec -- make test-rls
 ```
 
 See [docs/ci-cd.md](docs/ci-cd.md) for details on every workflow job and how to rehearse releases.

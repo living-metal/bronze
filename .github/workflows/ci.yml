@@ -167,11 +167,26 @@ jobs:
           tar -xz -C "${RUNNER_TEMP}/bin" -f "${RUNNER_TEMP}/actionlint.tar.gz" actionlint
           echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
 
-      - name: Lint GitHub Actions workflows and shell scripts
+      - name: Install mise (verified SHA-256)
+        env:
+          MISE_VERSION: "2026.12.21"
+          MISE_SHA256: "2faaf2ca717f18a97600f3801a168ac8d8de44f0190e529937e0b917b874f132"
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/bin"
+          curl -sSfL -o "${RUNNER_TEMP}/mise.tar.gz" \
+            "https://github.com/jdx/mise/releases/download/v${MISE_VERSION}/mise-v${MISE_VERSION}-linux-x64.tar.gz"
+          echo "${MISE_SHA256}  ${RUNNER_TEMP}/mise.tar.gz" | sha256sum -c -
+          tar -xz --strip-components=2 -C "${RUNNER_TEMP}/bin" -f "${RUNNER_TEMP}/mise.tar.gz" mise/bin/mise
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+
+      - name: Lint GitHub Actions workflows, shell scripts and mise.lock
         run: |
           set -euo pipefail
           actionlint
           shellcheck scripts/*.sh
+          mise trust
+          mise lock --check --platform macos-arm64,macos-x64,linux-x64,linux-arm64
 
   gitleaks:
     name: gitleaks

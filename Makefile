@@ -8,10 +8,16 @@ LDFLAGS := -s -w \
 	-X github.com/living-metal/bronze/internal/buildinfo.Commit=$(COMMIT) \
 	-X github.com/living-metal/bronze/internal/buildinfo.BuildDate=$(BUILD_DATE)
 
-.PHONY: help build lint fmt fmt-check test test-race test-cover test-rls vulncheck gitleaks actionlint verify-pg-roles dev-up dev-down ci clean
+.PHONY: help tools tools-lock build lint fmt fmt-check test test-race test-cover test-rls vulncheck gitleaks actionlint verify-pg-roles dev-up dev-down ci clean
 
 help: ## Show available make targets
 	@grep -E '^[a-zA-Z0-9_-]+:.*?## .*$$' $(MAKEFILE_LIST) | sort | awk 'BEGIN {FS = ":.*?## "}; {printf "  \033[36m%-18s\033[0m %s\n", $$1, $$2}'
+
+tools: ## Install locked Go and CI toolchain via mise (enforces mise.lock)
+	mise install --locked
+
+tools-lock: ## Refresh multi-platform checksums in mise.lock after bumping tool versions
+	mise lock --platform macos-arm64,macos-x64,linux-x64,linux-arm64
 
 build: ## Build the single bronze Go binary (Node-free default)
 	@mkdir -p $(BIN_DIR)
@@ -55,8 +61,8 @@ actionlint: ## Lint GitHub Actions workflow files and shell scripts
 verify-pg-roles: ## Verify PostgreSQL role separation invariants against local Postgres
 	./scripts/verify-pg-roles.sh
 
-dev-up: ## Start local PostgreSQL 16 via Docker Compose
-	docker compose up -d postgres
+dev-up: ## Start local PostgreSQL 16 via Docker Compose and wait until healthy
+	docker compose up -d --wait postgres
 
 dev-down: ## Stop local Docker Compose services
 	docker compose down

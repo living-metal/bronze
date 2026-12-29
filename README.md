@@ -10,23 +10,25 @@ The provider sent the sale twice. Billing returned HTTP 503 on the first attempt
 
 ## Quick start
 
-Requirements: Go 1.27+, Docker (for local PostgreSQL 16) and `golangci-lint` v2.16.0.
+Bronze uses [mise](https://mise.jdx.dev/) (`mise.toml` + `mise.lock`) to pin Go (read directly from `go.mod`), `golangci-lint`, `sqlc`, `gitleaks`, `actionlint`, `shellcheck` and `govulncheck`. Contributors with Go and `golangci-lint` already installed can also run `make ci` directly without `mise`.
 
 ```sh
-# Run local CI checks (format check, lint, race tests and build)
-make ci
+# Trust the repo config and install the locked toolchain
+mise trust
+make tools
 
-# Build and verify the CLI binary
-make build
+# Run local CI checks (format check, lint, race tests and build)
+mise exec -- make ci
 ./bin/bronze version
 
 # Start local PostgreSQL 16 with bronze_migrator / bronze_app roles
+# Requires Docker and the PostgreSQL client (psql)
 make dev-up
-make verify-pg-roles
-make test-rls
+PGPASSWORD=postgres_dev_password make verify-pg-roles
+mise exec -- make test-rls
 ```
 
-Run `make help` to list all available development targets.
+If you activate `mise` in your shell (`mise activate`), you can omit `mise exec --` and run `make ci` directly. Run `make help` to list all targets.
 
 ## Documentation
 
