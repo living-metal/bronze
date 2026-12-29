@@ -140,7 +140,16 @@ func MigrateDownWithOptions(ctx context.Context, pool *pgxpool.Pool, migrationsF
 	})
 }
 
+// withMigrationAdvisoryLock serializes migration operations across processes using
+// a PostgreSQL session-level advisory lock. Callers must use a direct or session-pooled
+// PostgreSQL connection (PgBouncer transaction pooling does not support session advisory
+// locks) and configure pool MaxConns >= 2 so the pinned lock connection cannot starve
+// migration queries.
 func withMigrationAdvisoryLock(ctx context.Context, pool *pgxpool.Pool, fn func() error) error {
+	if pool.Config().MaxConns < 2 {
+		return fmt.Errorf("migration pool requires MaxConns >= 2 to hold advisory lock alongside migration queries (got %d)", pool.Config().MaxConns)
+	}
+
 	conn, err := pool.Acquire(ctx)
 	if err != nil {
 		return fmt.Errorf("acquire connection for migration lock: %w", err)

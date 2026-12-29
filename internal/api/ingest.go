@@ -116,9 +116,9 @@ func writeIngestError(w http.ResponseWriter, logger *slog.Logger, err error) {
 	case errors.Is(err, ingest.ErrSourcePaused):
 		w.Header().Set("Retry-After", pausedRetryAfterSeconds)
 		writeProblem(w, logger, http.StatusServiceUnavailable, "Service Unavailable", "webhook source is temporarily paused")
-	case errors.Is(err, ingest.ErrSourceRefreshThrottled):
+	case errors.Is(err, ingest.ErrSourceRefreshThrottled), errors.Is(err, ingest.ErrSourceRefreshFailed):
 		w.Header().Set("Retry-After", refreshThrottleRetryAfter)
-		writeProblem(w, logger, http.StatusServiceUnavailable, "Service Unavailable", "source secret verification temporarily throttled; retry shortly")
+		writeProblem(w, logger, http.StatusServiceUnavailable, "Service Unavailable", "source secret verification temporarily unavailable; retry shortly")
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, ingest.ErrStaleSourceRevision):
 		w.Header().Set("Retry-After", backpressureRetryAfter)
 		writeProblem(w, logger, http.StatusServiceUnavailable, "Service Unavailable", "webhook ingestion temporarily unavailable; retry shortly")

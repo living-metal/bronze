@@ -115,6 +115,75 @@ $$;
 REVOKE ALL ON FUNCTION public.ensure_raw_events_partitions(INTEGER) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.ensure_raw_events_partitions(INTEGER) TO bronze_migrator;
 
+-- Transactionally move any receipts that spilled into public.raw_events_default for p_month
+-- into a dedicated monthly child partition while preserving exact row counts, FORCE ROW LEVEL
+-- SECURITY and append-only triggers on both partitions.
+-- +goose StatementBegin
+CREATE OR REPLACE FUNCTION public.split_raw_events_default_partition(p_month TIMESTAMPTZ)
+RETURNS BIGINT
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+  v_start    TIMESTAMPTZ := date_trunc('month', p_month AT TIME ZONE 'UTC') AT TIME ZONE 'UTC';
+  v_end      TIMESTAMPTZ := (date_trunc('month', p_month AT TIME ZONE 'UTC') + interval '1 month') AT TIME ZONE 'UTC';
+  v_name     TEXT := format('raw_events_y%sm%s', to_char(v_start AT TIME ZONE 'UTC', 'YYYY'), to_char(v_start AT TIME ZONE 'UTC', 'MM'));
+  v_moved    BIGINT := 0;
+  v_deleted  BIGINT := 0;
+  v_inserted BIGINT := 0;
+BEGIN
+  LOCK TABLE public.raw_events IN ACCESS EXCLUSIVE MODE;
+
+  IF to_regclass(format('public.%I', v_name)) IS NOT NULL THEN
+    RETURN 0;
+  END IF;
+
+  ALTER TABLE public.raw_events_default DISABLE TRIGGER USER;
+  ALTER TABLE public.raw_events_default DISABLE ROW LEVEL SECURITY;
+
+  CREATE TABLE public._raw_events_split_stage (LIKE public.raw_events);
+  REVOKE ALL ON TABLE public._raw_events_split_stage FROM PUBLIC;
+
+  INSERT INTO public._raw_events_split_stage
+  SELECT *
+  FROM public.raw_events_default
+  WHERE created_at >= v_start AND created_at < v_end;
+  GET DIAGNOSTICS v_moved = ROW_COUNT;
+
+  DELETE FROM public.raw_events_default
+  WHERE created_at >= v_start AND created_at < v_end;
+  GET DIAGNOSTICS v_deleted = ROW_COUNT;
+
+  IF v_deleted <> v_moved THEN
+    RAISE EXCEPTION 'split_raw_events_default_partition delete mismatch: staged=% deleted=%', v_moved, v_deleted;
+  END IF;
+
+  ALTER TABLE public.raw_events_default ENABLE ROW LEVEL SECURITY;
+  ALTER TABLE public.raw_events_default FORCE ROW LEVEL SECURITY;
+  ALTER TABLE public.raw_events_default ENABLE TRIGGER USER;
+
+  PERFORM public.ensure_raw_events_partition(v_start);
+
+  IF v_moved > 0 THEN
+    EXECUTE format('ALTER TABLE public.%I DISABLE ROW LEVEL SECURITY', v_name);
+    EXECUTE format('INSERT INTO public.%I SELECT * FROM public._raw_events_split_stage', v_name);
+    GET DIAGNOSTICS v_inserted = ROW_COUNT;
+    IF v_inserted <> v_moved THEN
+      RAISE EXCEPTION 'split_raw_events_default_partition insert mismatch: staged=% inserted=%', v_moved, v_inserted;
+    END IF;
+    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', v_name);
+    EXECUTE format('ALTER TABLE public.%I FORCE ROW LEVEL SECURITY', v_name);
+  END IF;
+
+  DROP TABLE public._raw_events_split_stage;
+  RETURN v_moved;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION public.split_raw_events_default_partition(TIMESTAMPTZ) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.split_raw_events_default_partition(TIMESTAMPTZ) TO bronze_migrator;
+
 -- Pre-create partitions for every month present in existing receipts plus 12 months ahead.
 SELECT public.ensure_raw_events_partition(m)
 FROM (
@@ -237,6 +306,7 @@ GRANT EXECUTE ON FUNCTION public.lock_tenant_for_ingest() TO bronze_app, bronze_
 LOCK TABLE public.raw_events IN ACCESS EXCLUSIVE MODE;
 
 DROP FUNCTION IF EXISTS public.lock_tenant_for_ingest();
+DROP FUNCTION IF EXISTS public.split_raw_events_default_partition(TIMESTAMPTZ);
 DROP FUNCTION IF EXISTS public.ensure_raw_events_partitions(INTEGER);
 DROP FUNCTION IF EXISTS public.ensure_raw_events_partition(TIMESTAMPTZ);
 

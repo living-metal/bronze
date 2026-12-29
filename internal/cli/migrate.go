@@ -40,6 +40,9 @@ func newMigrateCmd(rootOpts *rootOptions) *cobra.Command {
 			if cfg.MigratorDatabaseURL.IsEmpty() {
 				return errors.New("BRONZE_MIGRATOR_DATABASE_URL is required to run migrations as bronze_migrator")
 			}
+			if cfg.DBSimpleProtocol {
+				logger.Warn("BRONZE_DB_SIMPLE_PROTOCOL=true detected during migrate up; ensure BRONZE_MIGRATOR_DATABASE_URL uses a direct or session-pooled PostgreSQL connection (not PgBouncer transaction pooling)")
+			}
 			migrationsFS, sourceLabel, err := resolveMigrationsFS(migrationsDir, cmd.Flags().Changed("dir"))
 			if err != nil {
 				return err
@@ -90,6 +93,9 @@ func newMigrateCmd(rootOpts *rootOptions) *cobra.Command {
 			}
 			if cfg.MigratorDatabaseURL.IsEmpty() {
 				return errors.New("BRONZE_MIGRATOR_DATABASE_URL is required to roll back migrations as bronze_migrator")
+			}
+			if cfg.DBSimpleProtocol {
+				logger.Warn("BRONZE_DB_SIMPLE_PROTOCOL=true detected during migrate down; ensure BRONZE_MIGRATOR_DATABASE_URL uses a direct or session-pooled PostgreSQL connection (not PgBouncer transaction pooling)")
 			}
 			migrationsFS, sourceLabel, err := resolveMigrationsFS(migrationsDir, cmd.Flags().Changed("dir"))
 			if err != nil {

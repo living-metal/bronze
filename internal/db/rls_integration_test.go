@@ -212,6 +212,40 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		t.Fatalf("VerifyRuntimeReadiness() after restoring INSERT error = %v", err)
 	}
 
+	// Verify readiness also fails when River UPDATE or sequence USAGE privileges are revoked.
+	if _, revokeErr := pools.migrator.Exec(ctx, "REVOKE UPDATE ON TABLE river.river_job FROM bronze_app"); revokeErr != nil {
+		t.Fatalf("REVOKE UPDATE on river.river_job: %v", revokeErr)
+	}
+	t.Cleanup(func() {
+		if _, restoreErr := pools.migrator.Exec(context.WithoutCancel(ctx), "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE river.river_job TO bronze_app"); restoreErr != nil {
+			t.Logf("cleanup restore river.river_job grants: %v", restoreErr)
+		}
+	})
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err == nil {
+		t.Fatal("VerifyRuntimeReadiness() succeeded with revoked UPDATE on river.river_job, want error")
+	}
+	if _, grantErr := pools.migrator.Exec(ctx, "GRANT UPDATE ON TABLE river.river_job TO bronze_app"); grantErr != nil {
+		t.Fatalf("restore UPDATE on river.river_job: %v", grantErr)
+	}
+
+	if _, revokeErr := pools.migrator.Exec(ctx, "REVOKE USAGE ON SEQUENCE river.river_job_id_seq FROM bronze_app"); revokeErr != nil {
+		t.Fatalf("REVOKE USAGE on river.river_job_id_seq: %v", revokeErr)
+	}
+	t.Cleanup(func() {
+		if _, restoreErr := pools.migrator.Exec(context.WithoutCancel(ctx), "GRANT USAGE, SELECT ON SEQUENCE river.river_job_id_seq TO bronze_app"); restoreErr != nil {
+			t.Logf("cleanup restore river.river_job_id_seq grants: %v", restoreErr)
+		}
+	})
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err == nil {
+		t.Fatal("VerifyRuntimeReadiness() succeeded with revoked USAGE on river.river_job_id_seq, want error")
+	}
+	if _, grantErr := pools.migrator.Exec(ctx, "GRANT USAGE, SELECT ON SEQUENCE river.river_job_id_seq TO bronze_app"); grantErr != nil {
+		t.Fatalf("restore USAGE on river.river_job_id_seq: %v", grantErr)
+	}
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err != nil {
+		t.Fatalf("VerifyRuntimeReadiness() after restoring River grants error = %v", err)
+	}
+
 	// 2. Concurrent rollbacks from migration 2 must serialize cleanly via advisory lock:
 	// exactly one rolls back 2->1 and the second refuses rolling back 1->0 without AllowDestructive.
 	var (
@@ -946,6 +980,49 @@ func TestRLSIntegration_AppendOnlyDedupAndRiverTx(t *testing.T) {
 	assertPGErrorCode(t, childTruncErr, "55000", "TRUNCATE child partition as bronze_migrator")
 	_, defaultTruncErr := pools.migrator.Exec(ctx, "TRUNCATE public.raw_events_default")
 	assertPGErrorCode(t, defaultTruncErr, "55000", "TRUNCATE default partition as bronze_migrator")
+
+	// 6. Test transactional default-partition recovery: move the 2020-01 row from raw_events_default
+	// into a newly created raw_events_y2020m01 partition while preserving payload, child FORCE RLS
+	// and append-only triggers on both partitions.
+	var movedCount int64
+	if err := pools.migrator.QueryRow(
+		ctx,
+		"SELECT public.split_raw_events_default_partition($1)",
+		time.Date(2020, time.January, 1, 0, 0, 0, 0, time.UTC),
+	).Scan(&movedCount); err != nil {
+		t.Fatalf("split_raw_events_default_partition(2020-01) error = %v", err)
+	}
+	if movedCount != 1 {
+		t.Fatalf("split_raw_events_default_partition(2020-01) moved = %d, want 1", movedCount)
+	}
+
+	if txErr := db.WithTenantTx(ctx, pools.app, tc, func(txCtx context.Context, tx pgx.Tx) error {
+		var splitPart string
+		if qErr := tx.QueryRow(txCtx, "SELECT tableoid::regclass::text FROM public.raw_events WHERE id = $1", defaultRawID).Scan(&splitPart); qErr != nil {
+			return fmt.Errorf("inspect tableoid after split: %w", qErr)
+		}
+		if splitPart != "raw_events_y2020m01" && splitPart != "public.raw_events_y2020m01" {
+			return fmt.Errorf("defaultRawID after split in %q, want raw_events_y2020m01", splitPart)
+		}
+		got, getErr := sqlcgen.New(tx).GetRawEventByID(txCtx, defaultRawID)
+		if getErr != nil {
+			return getErr
+		}
+		if !bytes.Equal(got.Payload, payload) {
+			return errors.New("defaultRawID payload changed after default-partition split")
+		}
+		return nil
+	}); txErr != nil {
+		t.Fatalf("verify split_raw_events_default_partition result: %v", txErr)
+	}
+
+	// Verify append-only triggers and child FORCE RLS are still enforced on both partitions after split.
+	_, defaultAfterSplitErr := pools.migrator.Exec(ctx, "DELETE FROM public.raw_events_default")
+	assertPGErrorCode(t, defaultAfterSplitErr, "55000", "DELETE raw_events_default after split")
+	_, splitChildDelErr := pools.migrator.Exec(ctx, "DELETE FROM public.raw_events_y2020m01 WHERE id = $1", defaultRawID)
+	assertPGErrorCode(t, splitChildDelErr, "55000", "DELETE split child partition raw_events_y2020m01")
+	directSplitErr := pools.app.QueryRow(ctx, "SELECT count(*) FROM public.raw_events_y2020m01").Scan(&dummy)
+	assertPGErrorCode(t, directSplitErr, "42501", "direct SELECT on split child partition as bronze_app")
 }
 
 func TestRLSIntegration_SecurityDefinerBootstrapAndSimpleProtocol(t *testing.T) {

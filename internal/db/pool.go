@@ -214,8 +214,15 @@ SELECT
     WHEN to_regclass($1 || '.river_job') IS NOT NULL
     THEN has_table_privilege(current_user, $1 || '.river_job', 'SELECT')
       AND has_table_privilege(current_user, $1 || '.river_job', 'INSERT')
+      AND has_table_privilege(current_user, $1 || '.river_job', 'UPDATE')
     ELSE false
-  END AS can_use_river_job
+  END AS can_use_river_job,
+  CASE
+    WHEN to_regclass($1 || '.river_job_id_seq') IS NOT NULL
+    THEN has_sequence_privilege(current_user, $1 || '.river_job_id_seq', 'USAGE')
+      AND has_sequence_privilege(current_user, $1 || '.river_job_id_seq', 'SELECT')
+    ELSE false
+  END AS can_use_river_seq
 FROM pg_roles
 WHERE rolname = current_user
 `
@@ -245,6 +252,7 @@ func VerifyRuntimeReadiness(ctx context.Context, q RowQuerier, riverSchema strin
 		canUseSources    bool
 		canReadTenants   bool
 		canUseRiverJob   bool
+		canUseRiverSeq   bool
 	)
 	if err := q.QueryRow(ctx, verifyRuntimeReadinessSQL, schema).Scan(
 		&roleName,
@@ -258,6 +266,7 @@ func VerifyRuntimeReadiness(ctx context.Context, q RowQuerier, riverSchema strin
 		&canUseSources,
 		&canReadTenants,
 		&canUseRiverJob,
+		&canUseRiverSeq,
 	); err != nil {
 		return fmt.Errorf("verify postgres runtime readiness: %w", err)
 	}
@@ -290,7 +299,10 @@ func VerifyRuntimeReadiness(ctx context.Context, q RowQuerier, riverSchema strin
 		return errors.New("missing SELECT privilege on public.tenants; run bronze migrate up")
 	}
 	if !canUseRiverJob {
-		return fmt.Errorf("missing SELECT/INSERT privileges on %s.river_job; run bronze migrate up", schema)
+		return fmt.Errorf("missing SELECT/INSERT/UPDATE privileges on %s.river_job; run bronze migrate up", schema)
+	}
+	if !canUseRiverSeq {
+		return fmt.Errorf("missing USAGE/SELECT privileges on %s.river_job_id_seq; run bronze migrate up", schema)
 	}
 	return nil
 }

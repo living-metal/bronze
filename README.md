@@ -50,6 +50,7 @@ set -a && source .env && set +a
 ```
 
 > **v0.1.0 scope notes:**
+> - **Migrations connection:** `bronze migrate up` and `bronze migrate down` serialize operations with PostgreSQL session advisory locks, so `BRONZE_MIGRATOR_DATABASE_URL` must connect directly to PostgreSQL or through session-mode pooling (not PgBouncer transaction pooling).
 > - **Source provisioning:** Administrative tenant/source CLI and HTTP endpoints land in v0.2.0. To test end-to-end ingestion against local Postgres in v0.1.0, run `mise exec -- make test-rls` (which provisions synthetic tenants and AES-256-GCM encrypted sources via `internal/crypto` + `internal/db/sqlcgen`).
 > - **Worker behavior:** `bronze worker` runs with `FetchOnlyKnownKinds` enabled and intentionally does **not** consume `ingest.normalize_raw_event` jobs yet; queued normalization jobs stay durably `available` in `river.river_job` until v0.2.0 wires canonical normalization.
 
@@ -61,7 +62,13 @@ When rotating `BRONZE_ENCRYPTION_KEY`, bump `BRONZE_ENCRYPTION_KEY_VERSION` (for
 
 `public.raw_events` is range-partitioned monthly by `created_at`. Every `bronze migrate up` automatically pre-creates partitions for the current UTC month plus 12 months ahead via `public.ensure_raw_events_partitions(12)`. In long-running deployments, run `bronze migrate up` on deploy or schedule `SELECT public.ensure_raw_events_partitions(12);` as `bronze_migrator` monthly.
 
-If rows ever spill into `public.raw_events_default` for a month that lacks a dedicated partition, move them into a staging table under a maintenance lock as `bronze_migrator`, call `SELECT public.ensure_raw_events_partition('<YYYY-MM-01>'::timestamptz);`, then re-insert them into `public.raw_events`.
+If receipts ever spill into `public.raw_events_default` for a month without a dedicated partition, run the transactional recovery function as `bronze_migrator`:
+
+```sql
+SELECT public.split_raw_events_default_partition('2026-03-01'::timestamptz);
+```
+
+This acquires an `ACCESS EXCLUSIVE` lock inside a single transaction, stages and moves matching rows out of `public.raw_events_default`, creates the monthly child partition, verifies exact row counts and restores `FORCE ROW LEVEL SECURITY` and append-only triggers on both partitions.
 
 ### Container usage
 

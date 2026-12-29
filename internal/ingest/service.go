@@ -34,6 +34,11 @@ var (
 	// confirmed. Inbound HTTP handlers return a retryable 503 Retry-After instead of a
 	// permanent 401 that could break legitimate secret rotations.
 	ErrSourceRefreshThrottled = errors.New("webhook source refresh temporarily throttled")
+	// ErrSourceRefreshFailed indicates signature verification failed against a cached
+	// source and refreshing the latest secret from storage or decryption failed transiently.
+	// Inbound HTTP handlers return a retryable 503 Retry-After so legitimately rotated
+	// webhooks are never rejected with a permanent 401.
+	ErrSourceRefreshFailed = errors.New("webhook source secret refresh unavailable")
 )
 
 // JobInserter is the minimal transactional River enqueue interface satisfied by *river.Client[pgx.Tx].
@@ -326,7 +331,7 @@ func (s *Service) Ingest(ctx context.Context, sourceID uuid.UUID, headers http.H
 				slog.String("source_id", sourceID.String()),
 				slog.String("error", refreshErr.Error()),
 			)
-			return Result{}, ErrInvalidSignature
+			return Result{}, fmt.Errorf("%w: %w", ErrSourceRefreshFailed, refreshErr)
 		}
 		if !didRefresh {
 			return Result{}, ErrSourceRefreshThrottled

@@ -96,6 +96,7 @@ func TestIngestHandlerMappingAndPanicRecovery(t *testing.T) {
 		{name: "not found", ingester: stubIngester{err: ingest.ErrSourceNotFound}, path: "/v1/ingest/" + sourceID.String(), body: `{}`, wantStatus: http.StatusNotFound},
 		{name: "paused", ingester: stubIngester{err: ingest.ErrSourcePaused}, path: "/v1/ingest/" + sourceID.String(), body: `{}`, wantStatus: http.StatusServiceUnavailable, wantRetry: true},
 		{name: "refresh throttled", ingester: stubIngester{err: ingest.ErrSourceRefreshThrottled}, path: "/v1/ingest/" + sourceID.String(), body: `{}`, wantStatus: http.StatusServiceUnavailable, wantRetry: true},
+		{name: "refresh failed", ingester: stubIngester{err: ingest.ErrSourceRefreshFailed}, path: "/v1/ingest/" + sourceID.String(), body: `{}`, wantStatus: http.StatusServiceUnavailable, wantRetry: true},
 		{name: "invalid sig", ingester: stubIngester{err: ingest.ErrInvalidSignature}, path: "/v1/ingest/" + sourceID.String(), body: `{}`, wantStatus: http.StatusUnauthorized},
 		{name: "expired", ingester: stubIngester{err: ingest.ErrTimestampExpired}, path: "/v1/ingest/" + sourceID.String(), body: `{}`, wantStatus: http.StatusUnauthorized},
 		{name: "invalid payload", ingester: stubIngester{err: ingest.ErrInvalidPayload}, path: "/v1/ingest/" + sourceID.String(), body: `{}`, wantStatus: http.StatusBadRequest},

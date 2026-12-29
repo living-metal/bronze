@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -487,4 +488,87 @@ func TestSourceCacheBackgroundPruner(t *testing.T) {
 		time.Sleep(15 * time.Millisecond)
 	}
 	stop()
+}
+
+type noopStore struct{}
+
+func (noopStore) PersistWebhook(_ context.Context, _ PersistParams) (PersistResult, error) {
+	return PersistResult{RawEventID: uuid.Must(uuid.NewV7())}, nil
+}
+
+func TestServiceIngestRefreshFailureReturnsRetryableError(t *testing.T) {
+	t.Parallel()
+
+	masterKey := make([]byte, crypto.KeySize)
+	for i := range masterKey {
+		masterKey[i] = byte(0x81 + i)
+	}
+	kr, err := crypto.NewKeyring(1, map[int32][]byte{1: masterKey})
+	if err != nil {
+		t.Fatalf("NewKeyring() error = %v", err)
+	}
+
+	tenantID := uuid.Must(uuid.NewV7())
+	sourceID := uuid.Must(uuid.NewV7())
+	secretV1 := []byte("synthetic_refresh_fail_v1")
+	secretV2 := []byte("synthetic_refresh_fail_v2")
+	aad := crypto.SourceSecretAAD(tenantID, string(db.EnvLive), sourceID, 1)
+	ctV1, _, err := kr.Encrypt(secretV1, aad)
+	if err != nil {
+		t.Fatalf("Encrypt() error = %v", err)
+	}
+
+	var failNext atomic.Bool
+	resolver := func(_ context.Context, id uuid.UUID) (db.SourceContext, error) {
+		if failNext.Load() {
+			return db.SourceContext{}, errors.New("transient postgres connection reset")
+		}
+		return db.SourceContext{
+			SourceID:                id,
+			TenantID:                tenantID,
+			Environment:             db.EnvLive,
+			Provider:                ProviderStripe,
+			Status:                  "active",
+			SigningSecretCiphertext: ctV1,
+			KeyVersion:              1,
+			ReplayWindowSeconds:     300,
+			Config:                  []byte(`{}`),
+		}, nil
+	}
+
+	now := time.Unix(1700009000, 0)
+	cache, err := NewSourceCache(resolver, kr, SourceCacheOptions{
+		TTL:             60 * time.Second,
+		RefreshCooldown: 5 * time.Second,
+		Now:             func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("NewSourceCache() error = %v", err)
+	}
+	svc, err := NewService(cache, noopStore{}, func() time.Time { return now })
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+
+	// 1. Prime cache with valid v1 webhook.
+	body1 := []byte(`{"id":"evt_prime_1","type":"charge.succeeded"}`)
+	hdr1 := http.Header{}
+	hdr1.Set("Stripe-Signature", ComputeStripeSignatureHeader(secretV1, now, body1))
+	if _, err := svc.Ingest(t.Context(), sourceID, hdr1, body1); err != nil {
+		t.Fatalf("prime Ingest() error = %v", err)
+	}
+
+	// 2. Simulate transient DB failure when a webhook signed with rotated secretV2 triggers refresh.
+	// Service MUST return retryable ErrSourceRefreshFailed (503), NEVER permanent ErrInvalidSignature (401).
+	failNext.Store(true)
+	body2 := []byte(`{"id":"evt_rotated_2","type":"charge.succeeded"}`)
+	hdr2 := http.Header{}
+	hdr2.Set("Stripe-Signature", ComputeStripeSignatureHeader(secretV2, now, body2))
+	_, ingestErr := svc.Ingest(t.Context(), sourceID, hdr2, body2)
+	if !errors.Is(ingestErr, ErrSourceRefreshFailed) {
+		t.Fatalf("Ingest() on transient refresh failure err = %v, want ErrSourceRefreshFailed", ingestErr)
+	}
+	if errors.Is(ingestErr, ErrInvalidSignature) {
+		t.Fatalf("Ingest() misclassified transient refresh failure as permanent ErrInvalidSignature: %v", ingestErr)
+	}
 }
