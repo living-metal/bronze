@@ -1,0 +1,21 @@
+{
+  "id": "evt_syn_dp_reinstated_40",
+  "object": "event",
+  "api_version": "2025-02-24.acacia",
+  "created": 1735689765,
+  "livemode": false,
+  "type": "charge.dispute.funds_reinstated",
+  "data": {
+    "object": {
+      "id": "dp_syn_016",
+      "object": "dispute",
+      "amount": 5000,
+      "currency": "usd",
+      "charge": "ch_syn_001",
+      "payment_intent": "pi_syn_001",
+      "reason": "fraudulent",
+      "status": "won",
+      "created": 1735689765
+    }
+  }
+}

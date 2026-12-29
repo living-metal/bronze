@@ -15,6 +15,8 @@ import (
 
 	"github.com/living-metal/bronze/internal/buildinfo"
 	"github.com/living-metal/bronze/internal/db"
+	"github.com/living-metal/bronze/internal/ingest"
+	"github.com/living-metal/bronze/internal/ledger"
 	"github.com/living-metal/bronze/internal/queue"
 )
 
@@ -78,21 +80,28 @@ func newWorkerCmd(rootOpts *rootOptions) *cobra.Command {
 				return fmt.Errorf("verify database role: %w", roleErr)
 			}
 
+			registry, err := ingest.NewBuiltinRegistry()
+			if err != nil {
+				return fmt.Errorf("init adapter registry: %w", err)
+			}
+
+			normalizer, err := ledger.NewNormalizer(pool, registry)
+			if err != nil {
+				return fmt.Errorf("init ledger normalizer: %w", err)
+			}
+
 			softStopTimeout, hardBudget := computeWorkerShutdownBudgets(cfg.ShutdownTimeout)
-			// In v0.1.0, NewDefaultWorkersWithLogger registers only system.noop.
-			// FetchOnlyKnownKinds + LeaderElectionDisabled ensure queued ingest.normalize_raw_event
-			// jobs stay durably available until v0.2.0 wires canonical normalization.
-			workers := queue.NewDefaultWorkersWithLogger(logger)
+
+			workers := queue.NewWorkers(logger, normalizer.NormalizeRawEvent)
 
 			client, err := queue.NewWorkerClient(pool, workers, queue.Config{
-				Schema:                 cfg.RiverSchema,
-				Logger:                 logger,
-				PollOnly:               cfg.RiverPollOnly,
-				LeaderElectionDisabled: true,
-				FetchCooldown:          cfg.WorkerFetchCooldown,
-				JobTimeout:             cfg.WorkerJobTimeout,
-				RescueStuckJobsAfter:   cfg.WorkerRescueAfter,
-				SoftStopTimeout:        softStopTimeout,
+				Schema:               cfg.RiverSchema,
+				Logger:               logger,
+				PollOnly:             cfg.RiverPollOnly,
+				FetchCooldown:        cfg.WorkerFetchCooldown,
+				JobTimeout:           cfg.WorkerJobTimeout,
+				RescueStuckJobsAfter: cfg.WorkerRescueAfter,
+				SoftStopTimeout:      softStopTimeout,
 				Queues: map[string]river.QueueConfig{
 					river.QueueDefault: {MaxWorkers: cfg.WorkerMaxWorkers},
 				},

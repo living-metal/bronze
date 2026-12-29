@@ -181,6 +181,27 @@ func seedTenantEnvResources(
 	return sourceID, keyID, keyPrefix
 }
 
+// insertCanonicalEventForRaw records a canonical event that references an existing raw event.
+func insertCanonicalEventForRaw(ctx context.Context, tx pgx.Tx, canonicalID, rawID uuid.UUID) error {
+	tag, err := tx.Exec(ctx, `
+		INSERT INTO public.canonical_events (
+		  id, tenant_id, environment, source_id, raw_event_id, raw_event_created_at, provider,
+		  provider_event_type, external_event_id, event_type, external_object_id, occurred_at, data
+		)
+		SELECT $1, tenant_id, environment, source_id, id, created_at, provider,
+		  provider_event_type, external_event_id, 'payment.succeeded', 'pi_rls_test', created_at, '{}'::jsonb
+		FROM public.raw_events
+		WHERE id = $2
+	`, canonicalID, rawID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() != 1 {
+		return fmt.Errorf("inserted %d canonical events for raw event %s, want 1", tag.RowsAffected(), rawID)
+	}
+	return nil
+}
+
 func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 	pools := setupIntegrationPools(t)
 	ctx := t.Context()
@@ -228,6 +249,27 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		t.Fatalf("restore UPDATE on river.river_job: %v", grantErr)
 	}
 
+	// River deletes finished jobs and maintains its leader row, so those privileges are required too.
+	t.Cleanup(func() {
+		if _, restoreErr := pools.migrator.Exec(context.WithoutCancel(ctx), "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE river.river_leader TO bronze_app"); restoreErr != nil {
+			t.Logf("cleanup restore river.river_leader grants: %v", restoreErr)
+		}
+	})
+	for _, grant := range []string{"DELETE ON TABLE river.river_job", "UPDATE ON TABLE river.river_leader"} {
+		if _, revokeErr := pools.migrator.Exec(ctx, "REVOKE "+grant+" FROM bronze_app"); revokeErr != nil {
+			t.Fatalf("REVOKE %s: %v", grant, revokeErr)
+		}
+		if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err == nil {
+			t.Fatalf("VerifyRuntimeReadiness() succeeded with revoked %s, want error", grant)
+		}
+		if _, grantErr := pools.migrator.Exec(ctx, "GRANT "+grant+" TO bronze_app"); grantErr != nil {
+			t.Fatalf("restore %s: %v", grant, grantErr)
+		}
+		if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err != nil {
+			t.Fatalf("VerifyRuntimeReadiness() after restoring %s error = %v", grant, err)
+		}
+	}
+
 	if _, revokeErr := pools.migrator.Exec(ctx, "REVOKE USAGE ON SEQUENCE river.river_job_id_seq FROM bronze_app"); revokeErr != nil {
 		t.Fatalf("REVOKE USAGE on river.river_job_id_seq: %v", revokeErr)
 	}
@@ -247,7 +289,20 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 	}
 
 	// 2. Concurrent rollbacks from migration 2 must serialize cleanly via advisory lock:
-	// exactly one rolls back 2->1 and the second refuses rolling back 1->0 without AllowDestructive.
+	// 2. Roll back migration 3 -> 2 (canonical ledger) and verify readiness fails closed
+	// when v0.2.0 tables are absent, then verify concurrent MigrateDown serialization
+	// across 2 -> 1 and refusal on 1 -> 0 without AllowDestructive.
+	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
+		t.Fatalf("MigrateDown(3->2) error = %v", err)
+	}
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err == nil {
+		t.Fatal("VerifyRuntimeReadiness() succeeded after rolling back migration 3, want error")
+	}
+	// The rollback must restore a split function that works without canonical_events.
+	if _, err := pools.migrator.Exec(ctx, "SELECT public.split_raw_events_default_partition($1)", time.Date(2019, time.January, 1, 0, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatalf("split_raw_events_default_partition() after MigrateDown(3->2) error = %v", err)
+	}
+
 	var (
 		wg      sync.WaitGroup
 		errCh   = make(chan error, 2)
@@ -365,20 +420,23 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		}
 	}
 
-	// Upgrade populated schema 1 -> 2 and verify all multi-tenant receipts survive into monthly partitions.
+	// Upgrade populated schema 1 -> 2 -> 3 and verify all multi-tenant receipts survive into monthly partitions.
 	if err := db.MigrateUp(ctx, pools.migrator, db.MigrateOptions{
 		MigrationsFS: migrations.FS,
 		RiverSchema:  db.DefaultRiverSchema,
 	}); err != nil {
-		t.Fatalf("MigrateUp(populated 1->2) error = %v", err)
+		t.Fatalf("MigrateUp(populated 1->3) error = %v", err)
 	}
-	assertReceiptsPreserved("after populated upgrade 1->2")
+	assertReceiptsPreserved("after populated upgrade 1->3")
 
-	// Downgrade populated schema 2 -> 1 and verify all multi-tenant receipts survive unpartitioned.
+	// Downgrade populated schema 3 -> 2 -> 1 and verify all multi-tenant receipts survive unpartitioned.
+	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
+		t.Fatalf("MigrateDown(populated 3->2) error = %v", err)
+	}
 	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
 		t.Fatalf("MigrateDown(populated 2->1) error = %v", err)
 	}
-	assertReceiptsPreserved("after populated downgrade 2->1")
+	assertReceiptsPreserved("after populated downgrade 3->2->1")
 
 	// 4. Explicitly opt in to destructive rollback of migration 1, verify readiness fails closed, then MigrateUp.
 	if err := db.MigrateDownWithOptions(ctx, pools.migrator, migrations.FS, db.MigrateDownOptions{AllowDestructive: true}); err != nil {
@@ -397,7 +455,17 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		t.Fatalf("VerifyRuntimeReadiness() after re-migrate error = %v", err)
 	}
 
-	tables := []string{"tenants", "api_keys", "sources", "raw_event_dedup", "raw_events", "raw_events_default"}
+	tables := []string{
+		"tenants",
+		"api_keys",
+		"sources",
+		"raw_event_dedup",
+		"raw_events",
+		"raw_events_default",
+		"canonical_events",
+		"ledger_entries",
+		"transactions",
+	}
 	for _, table := range tables {
 		var rlsEnabled, rlsForced bool
 		if err := pools.migrator.QueryRow(ctx, `
@@ -520,9 +588,53 @@ func TestRLSIntegration_FailClosedCrossTenantAndCrossEnv(t *testing.T) {
 	eventASandbox := insertEvent(tenantA, db.EnvSandbox, sourceASandbox, "evt_a_sandbox_001")
 	eventBLive := insertEvent(tenantB, db.EnvLive, sourceBLive, "evt_b_live_001")
 
-	allTables := []string{"tenants", "api_keys", "sources", "raw_event_dedup", "raw_events"}
+	// Seed one canonical event, ledger entry and transaction per scope. All three scopes share a
+	// movement_key, which proves movement uniqueness never crosses a tenant, environment or source.
+	const insertLedgerEntrySQL = `
+		INSERT INTO public.ledger_entries (
+		  id, tenant_id, environment, source_id, canonical_event_id, external_object_id,
+		  entry_type, direction, amount_minor, currency, status, occurred_at, movement_key
+		) VALUES ($1, $2, $3, $4, $5, 'pi_rls_test', 'settlement', 'credit', 1999, 'USD', 'settled', now(), 'settlement:pi_rls_test')`
+	ledgerScopes := []struct {
+		tc       db.TenantContext
+		sourceID uuid.UUID
+		rawID    uuid.UUID
+	}{
+		{tc: db.TenantContext{TenantID: tenantA, Environment: db.EnvLive}, sourceID: sourceALive, rawID: eventALive},
+		{tc: db.TenantContext{TenantID: tenantA, Environment: db.EnvSandbox}, sourceID: sourceASandbox, rawID: eventASandbox},
+		{tc: db.TenantContext{TenantID: tenantB, Environment: db.EnvLive}, sourceID: sourceBLive, rawID: eventBLive},
+	}
+	for _, scope := range ledgerScopes {
+		canonicalID := mustNewID(t)
+		if txErr := db.WithTenantTx(ctx, pools.app, scope.tc, func(txCtx context.Context, tx pgx.Tx) error {
+			if err := insertCanonicalEventForRaw(txCtx, tx, canonicalID, scope.rawID); err != nil {
+				return fmt.Errorf("insert canonical_events: %w", err)
+			}
+			if _, err := tx.Exec(txCtx, insertLedgerEntrySQL, mustNewID(t), scope.tc.TenantID, string(scope.tc.Environment), scope.sourceID, canonicalID); err != nil {
+				return fmt.Errorf("insert ledger_entries: %w", err)
+			}
+			_, err := tx.Exec(txCtx, `
+				INSERT INTO public.transactions (
+				  id, tenant_id, environment, source_id, provider, external_object_id, direction,
+				  amount_minor, currency, status, last_canonical_event_id, first_occurred_at, last_occurred_at
+				) VALUES ($1, $2, $3, $4, 'stripe', 'pi_rls_test', 'credit', 1999, 'USD', 'settled', $5, now(), now())
+			`, mustNewID(t), scope.tc.TenantID, string(scope.tc.Environment), scope.sourceID, canonicalID)
+			return err
+		}); txErr != nil {
+			t.Fatalf("seed ledger rows for %s/%s failed: %v", scope.tc.TenantID, scope.tc.Environment, txErr)
+		}
 
-	// 1. Fail-closed on unset context across all 5 tables (SELECT = 0, INSERT rejected).
+		duplicateErr := db.WithTenantTx(ctx, pools.app, scope.tc, func(txCtx context.Context, tx pgx.Tx) error {
+			_, err := tx.Exec(txCtx, insertLedgerEntrySQL, mustNewID(t), scope.tc.TenantID, string(scope.tc.Environment), scope.sourceID, canonicalID)
+			return err
+		})
+		assertPGErrorCode(t, duplicateErr, "23505", "duplicate movement_key within one source")
+	}
+
+	ledgerTables := []string{"canonical_events", "ledger_entries", "transactions"}
+	allTables := append([]string{"tenants", "api_keys", "sources", "raw_event_dedup", "raw_events"}, ledgerTables...)
+
+	// 1. Fail-closed on unset context across all 8 tables (SELECT = 0, INSERT rejected).
 	for _, table := range allTables {
 		var count int
 		if scanErr := pools.app.QueryRow(ctx, "SELECT count(*) FROM public."+table).Scan(&count); scanErr != nil {
@@ -581,7 +693,28 @@ func TestRLSIntegration_FailClosedCrossTenantAndCrossEnv(t *testing.T) {
 		})
 	}
 
-	// 3. Cross-tenant & cross-env isolation across all 5 tables (including raw_event_dedup).
+	// 3. Cross-tenant & cross-env isolation across all 8 tables. Each scope was seeded with exactly
+	// one row per ledger table, so any other count means a leak or a hidden own row.
+	for _, scope := range ledgerScopes {
+		if txErr := db.WithTenantTx(ctx, pools.app, scope.tc, func(txCtx context.Context, tx pgx.Tx) error {
+			for _, table := range ledgerTables {
+				var visible, own int
+				if err := tx.QueryRow(txCtx,
+					"SELECT count(*), count(*) FILTER (WHERE tenant_id = $1 AND environment = $2) FROM public."+table,
+					scope.tc.TenantID, string(scope.tc.Environment),
+				).Scan(&visible, &own); err != nil {
+					return fmt.Errorf("count %s: %w", table, err)
+				}
+				if visible != 1 || own != 1 {
+					return fmt.Errorf("%s rows (visible, own) = (%d, %d), want (1, 1)", table, visible, own)
+				}
+			}
+			return nil
+		}); txErr != nil {
+			t.Fatalf("ledger isolation for %s/%s failed: %v", scope.tc.TenantID, scope.tc.Environment, txErr)
+		}
+	}
+
 	tcALive := db.TenantContext{TenantID: tenantA, Environment: db.EnvLive}
 	if txErr := db.WithTenantTx(ctx, pools.app, tcALive, func(txCtx context.Context, tx pgx.Tx) error {
 		q := sqlcgen.New(tx)
@@ -692,7 +825,15 @@ func TestRLSIntegration_FailClosedCrossTenantAndCrossEnv(t *testing.T) {
 	})
 	assertPGErrorCode(t, spoofEnvDedupErr, "42501", "cross-env INSERT raw_event_dedup")
 
-	// 6. bronze_app must have no DELETE privilege on any of the 5 tables.
+	// 6. bronze_app must have no DELETE privilege on any of the 8 tables and no UPDATE privilege
+	// on the append-only ledger tables.
+	for _, table := range []string{"canonical_events", "ledger_entries"} {
+		updErr := db.WithTenantTx(ctx, pools.app, tcALive, func(txCtx context.Context, tx pgx.Tx) error {
+			_, execErr := tx.Exec(txCtx, "UPDATE public."+table+" SET metadata = '{}'::jsonb")
+			return execErr
+		})
+		assertPGErrorCode(t, updErr, "42501", "UPDATE public."+table+" as bronze_app")
+	}
 	for _, table := range allTables {
 		delErr := db.WithTenantTx(ctx, pools.app, tcALive, func(txCtx context.Context, tx pgx.Tx) error {
 			_, execErr := tx.Exec(txCtx, "DELETE FROM public."+table)
@@ -971,19 +1112,27 @@ func TestRLSIntegration_AppendOnlyDedupAndRiverTx(t *testing.T) {
 	directDefaultErr := pools.app.QueryRow(ctx, "SELECT count(*) FROM public.raw_events_default").Scan(&dummy)
 	assertPGErrorCode(t, directDefaultErr, "42501", "direct SELECT on raw_events_default as bronze_app")
 
-	// Append-only triggers must block UPDATE, DELETE and TRUNCATE directly on child and default partitions too.
+	// Append-only triggers must block UPDATE, DELETE and TRUNCATE (including CASCADE past
+	// the canonical_events foreign key) directly on child and default partitions too.
 	_, childUpdateErr := pools.migrator.Exec(ctx, "UPDATE public.raw_events_y2026m03 SET request_id = 'tampered' WHERE id = $1", marchRawID)
 	assertPGErrorCode(t, childUpdateErr, "55000", "UPDATE child partition as bronze_migrator")
 	_, childDeleteErr := pools.migrator.Exec(ctx, "DELETE FROM public.raw_events_y2026m03 WHERE id = $1", marchRawID)
 	assertPGErrorCode(t, childDeleteErr, "55000", "DELETE child partition as bronze_migrator")
-	_, childTruncErr := pools.migrator.Exec(ctx, "TRUNCATE public.raw_events_y2026m03")
-	assertPGErrorCode(t, childTruncErr, "55000", "TRUNCATE child partition as bronze_migrator")
-	_, defaultTruncErr := pools.migrator.Exec(ctx, "TRUNCATE public.raw_events_default")
-	assertPGErrorCode(t, defaultTruncErr, "55000", "TRUNCATE default partition as bronze_migrator")
+	_, childTruncErr := pools.migrator.Exec(ctx, "TRUNCATE public.raw_events_y2026m03 CASCADE")
+	assertPGErrorCode(t, childTruncErr, "55000", "TRUNCATE child partition CASCADE as bronze_migrator")
+	_, defaultTruncErr := pools.migrator.Exec(ctx, "TRUNCATE public.raw_events_default CASCADE")
+	assertPGErrorCode(t, defaultTruncErr, "55000", "TRUNCATE default partition CASCADE as bronze_migrator")
 
 	// 6. Test transactional default-partition recovery: move the 2020-01 row from raw_events_default
 	// into a newly created raw_events_y2020m01 partition while preserving payload, child FORCE RLS
-	// and append-only triggers on both partitions.
+	// and append-only triggers on both partitions. A canonical event references the moved receipt,
+	// so the split must also keep that foreign key intact.
+	canonicalID := mustNewID(t)
+	if txErr := db.WithTenantTx(ctx, pools.app, tc, func(txCtx context.Context, tx pgx.Tx) error {
+		return insertCanonicalEventForRaw(txCtx, tx, canonicalID, defaultRawID)
+	}); txErr != nil {
+		t.Fatalf("insert canonical event referencing raw_events_default: %v", txErr)
+	}
 	var movedCount int64
 	if err := pools.migrator.QueryRow(
 		ctx,
@@ -1011,13 +1160,49 @@ func TestRLSIntegration_AppendOnlyDedupAndRiverTx(t *testing.T) {
 		if !bytes.Equal(got.Payload, payload) {
 			return errors.New("defaultRawID payload changed after default-partition split")
 		}
+		var linkedRawID uuid.UUID
+		if qErr := tx.QueryRow(txCtx, `
+			SELECT r.id
+			FROM public.canonical_events c
+			INNER JOIN public.raw_events r ON r.created_at = c.raw_event_created_at AND r.id = c.raw_event_id
+			WHERE c.id = $1
+		`, canonicalID).Scan(&linkedRawID); qErr != nil {
+			return fmt.Errorf("follow canonical event to split receipt: %w", qErr)
+		}
+		if linkedRawID != defaultRawID {
+			return fmt.Errorf("canonical event links to %s after split, want %s", linkedRawID, defaultRawID)
+		}
 		return nil
 	}); txErr != nil {
 		t.Fatalf("verify split_raw_events_default_partition result: %v", txErr)
 	}
 
-	// Verify append-only triggers and child FORCE RLS catalog flags are still enforced on both partitions after split.
-	for _, partTable := range []string{"raw_events_default", "raw_events_y2020m01"} {
+	// The re-added foreign key must be validated and must still reject a missing receipt.
+	var fkValidated bool
+	if err := pools.migrator.QueryRow(ctx, `
+		SELECT convalidated
+		FROM pg_constraint
+		WHERE conrelid = 'public.canonical_events'::regclass AND conname = 'fk_canonical_events_raw_event'
+	`).Scan(&fkValidated); err != nil {
+		t.Fatalf("inspect fk_canonical_events_raw_event after split: %v", err)
+	}
+	if !fkValidated {
+		t.Fatal("fk_canonical_events_raw_event is not validated after split")
+	}
+	orphanErr := db.WithTenantTx(ctx, pools.app, tc, func(txCtx context.Context, tx pgx.Tx) error {
+		_, execErr := tx.Exec(txCtx, `
+			INSERT INTO public.canonical_events (
+			  id, tenant_id, environment, source_id, raw_event_id, raw_event_created_at,
+			  provider, external_event_id, event_type, occurred_at, data
+			) VALUES ($1, $2, $3, $4, $5, now(), 'stripe', 'evt_orphan_001', 'payment.succeeded', now(), '{}'::jsonb)
+		`, mustNewID(t), tenantID, string(db.EnvLive), sourceID, mustNewID(t))
+		return execErr
+	})
+	assertPGErrorCode(t, orphanErr, "23503", "canonical event without a receipt after split")
+
+	// Verify append-only triggers and FORCE RLS catalog flags are still enforced on both partitions
+	// and on the two tables whose RLS the split suspends while it validates the foreign key.
+	for _, partTable := range []string{"raw_events_default", "raw_events_y2020m01", "raw_events", "canonical_events"} {
 		var rlsEnabled, rlsForced bool
 		if qErr := pools.migrator.QueryRow(ctx, `
 			SELECT c.relrowsecurity, c.relforcerowsecurity
@@ -1028,7 +1213,7 @@ func TestRLSIntegration_AppendOnlyDedupAndRiverTx(t *testing.T) {
 			t.Fatalf("inspect RLS flags for %s after split: %v", partTable, qErr)
 		}
 		if !rlsEnabled || !rlsForced {
-			t.Fatalf("partition %s RLS flags after split = (enabled=%v, forced=%v), want (true, true)", partTable, rlsEnabled, rlsForced)
+			t.Fatalf("table %s RLS flags after split = (enabled=%v, forced=%v), want (true, true)", partTable, rlsEnabled, rlsForced)
 		}
 	}
 	_, defaultAfterSplitErr := pools.migrator.Exec(ctx, "DELETE FROM public.raw_events_default")

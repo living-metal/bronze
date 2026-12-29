@@ -106,6 +106,18 @@ type Config struct {
 	SourceRefreshCooldown  time.Duration
 }
 
+const (
+	defaultWorkerMaxWorkers = 32
+	// reservedWorkerConns keeps pool connections free for River's LISTEN connection,
+	// job fetching, job completion and leader election.
+	reservedWorkerConns = 4
+)
+
+// maxWorkersForPool returns the most job workers a pool of maxConns can serve.
+func maxWorkersForPool(maxConns int32) int {
+	return max(1, int(maxConns)-reservedWorkerConns)
+}
+
 // Defaults returns a Config populated with safe local-development defaults.
 func Defaults() Config {
 	return Config{
@@ -116,17 +128,17 @@ func Defaults() Config {
 		IdleTimeout:           60 * time.Second,
 		ShutdownTimeout:       15 * time.Second,
 		MaxIngestBodyBytes:    1 << 20, // 1 MiB
-		MaxConcurrentIngest:   128,
+		MaxConcurrentIngest:   256,
 		IngestTimeout:         5 * time.Second,
 		LogLevel:              "info",
 		LogFormat:             "json",
 		DBSimpleProtocol:      false,
-		DBMaxConns:            20,
+		DBMaxConns:            50,
 		DBMinConns:            2,
 		RiverSchema:           "river",
 		RiverPollOnly:         false,
-		WorkerMaxWorkers:      200,
-		WorkerFetchCooldown:   20 * time.Millisecond,
+		WorkerMaxWorkers:      defaultWorkerMaxWorkers,
+		WorkerFetchCooldown:   5 * time.Millisecond,
 		WorkerJobTimeout:      1 * time.Minute,
 		WorkerRescueAfter:     5 * time.Minute,
 		EncryptionKeyVersion:  1,
@@ -191,6 +203,8 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	if cfg.MaxConcurrentIngest, err = parseIntEnv(lookup, "BRONZE_MAX_CONCURRENT_INGEST", cfg.MaxConcurrentIngest); err != nil {
 		return Config{}, err
 	}
+	// Shrink only the default to fit a small pool, so a serve-only deployment still starts.
+	cfg.WorkerMaxWorkers = min(cfg.WorkerMaxWorkers, maxWorkersForPool(cfg.DBMaxConns))
 	if cfg.WorkerMaxWorkers, err = parseIntEnv(lookup, "BRONZE_WORKER_MAX_WORKERS", cfg.WorkerMaxWorkers); err != nil {
 		return Config{}, err
 	}
@@ -272,6 +286,10 @@ func (c Config) Validate() error {
 	}
 	if c.WorkerMaxWorkers <= 0 {
 		return errors.New("BRONZE_WORKER_MAX_WORKERS must be positive")
+	}
+	if limit := maxWorkersForPool(c.DBMaxConns); c.WorkerMaxWorkers > limit {
+		return fmt.Errorf("BRONZE_WORKER_MAX_WORKERS %d must not exceed %d (BRONZE_DB_MAX_CONNS %d minus %d reserved for River)",
+			c.WorkerMaxWorkers, limit, c.DBMaxConns, reservedWorkerConns)
 	}
 	if c.WorkerFetchCooldown <= 0 {
 		return errors.New("BRONZE_WORKER_FETCH_COOLDOWN must be positive")

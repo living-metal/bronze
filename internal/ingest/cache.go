@@ -13,6 +13,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"golang.org/x/sync/singleflight"
 
+	"github.com/living-metal/bronze/internal/adapter"
 	"github.com/living-metal/bronze/internal/crypto"
 	"github.com/living-metal/bronze/internal/db"
 )
@@ -32,7 +33,6 @@ type SourceResolver func(ctx context.Context, sourceID uuid.UUID) (db.SourceCont
 // secrets kept strictly in memory. Sensitive byte slices are redacted from logs/fmt/JSON.
 type CachedSource struct {
 	Context         db.SourceContext `json:"context"`
-	CustomConfig    CustomHMACConfig `json:"-"`
 	PrimarySecret   []byte           `json:"-"`
 	SecondarySecret []byte           `json:"-"`
 	Generation      uint64           `json:"-"`
@@ -94,6 +94,9 @@ type SourceCacheOptions struct {
 	LoadTimeout     time.Duration
 	MaxEntries      int
 	Now             func() time.Time
+	// Registry selects the provider adapters used by a Service built on this cache.
+	// Nil means NewBuiltinRegistry().
+	Registry *adapter.Registry
 }
 
 // SourceCache caches decrypted source metadata in memory with TTL expiration,
@@ -107,6 +110,7 @@ type SourceCache struct {
 	loadTimeout     time.Duration
 	maxEntries      int
 	now             func() time.Time
+	registry        *adapter.Registry
 
 	mu         sync.RWMutex
 	entries    map[uuid.UUID]*cacheEntry
@@ -143,6 +147,13 @@ func NewSourceCache(resolver SourceResolver, keyring *crypto.Keyring, opts Sourc
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	registry := opts.Registry
+	if registry == nil {
+		var err error
+		if registry, err = NewBuiltinRegistry(); err != nil {
+			return nil, err
+		}
+	}
 
 	return &SourceCache{
 		resolver:        resolver,
@@ -152,6 +163,7 @@ func NewSourceCache(resolver SourceResolver, keyring *crypto.Keyring, opts Sourc
 		loadTimeout:     loadTimeout,
 		maxEntries:      maxEntries,
 		now:             nowFn,
+		registry:        registry,
 		entries:         make(map[uuid.UUID]*cacheEntry),
 		refreshing:      make(map[uuid.UUID]bool),
 	}, nil
@@ -380,7 +392,7 @@ func (c *SourceCache) loadAndCache(ctx context.Context, sourceID uuid.UUID, mark
 		return CachedSource{}, fmt.Errorf("load source %s: %w", sourceID, err)
 	}
 
-	cached, err := decryptAndPrepareSource(sc, c.keyring, fetchGen)
+	cached, err := decryptAndPrepareSource(sc, c.keyring, c.registry, fetchGen)
 	if err != nil {
 		return CachedSource{}, err
 	}
@@ -419,13 +431,13 @@ func (c *SourceCache) loadAndCache(ctx context.Context, sourceID uuid.UUID, mark
 	return snapshot, nil
 }
 
-func decryptAndPrepareSource(sc db.SourceContext, keyring *crypto.Keyring, gen uint64) (CachedSource, error) {
-	var customCfg CustomHMACConfig
+func decryptAndPrepareSource(sc db.SourceContext, keyring *crypto.Keyring, registry *adapter.Registry, gen uint64) (CachedSource, error) {
 	if sc.Provider == ProviderCustomHMAC {
-		var cfgErr error
-		customCfg, cfgErr = ParseCustomHMACConfig(sc.Config)
-		if cfgErr != nil {
-			return CachedSource{}, fmt.Errorf("parse source custom_hmac config: %w", cfgErr)
+		// An unregistered provider is reported by Service.Ingest as ErrUnsupportedProvider.
+		if a, err := registry.Get(sc.Provider); err == nil {
+			if cfgErr := a.ValidateConfig(sc.Config); cfgErr != nil {
+				return CachedSource{}, fmt.Errorf("validate source custom_hmac config: %w", cfgErr)
+			}
 		}
 	}
 
@@ -447,7 +459,6 @@ func decryptAndPrepareSource(sc db.SourceContext, keyring *crypto.Keyring, gen u
 
 	return CachedSource{
 		Context:         sc,
-		CustomConfig:    customCfg,
 		PrimarySecret:   primary,
 		SecondarySecret: secondary,
 		Generation:      gen,

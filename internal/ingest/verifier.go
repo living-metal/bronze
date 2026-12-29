@@ -4,90 +4,53 @@ package ingest
 
 import (
 	"bytes"
-	"crypto/hmac"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/hex"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/living-metal/bronze/internal/adapter"
+	"github.com/living-metal/bronze/internal/adapter/customhmac"
+	"github.com/living-metal/bronze/internal/adapter/stripe"
+	"github.com/living-metal/bronze/internal/domain"
 )
 
 const (
 	// ProviderStripe is the built-in Stripe webhook provider identifier.
-	ProviderStripe = "stripe"
+	ProviderStripe = adapter.ProviderStripe
 	// ProviderCustomHMAC is the built-in generic custom HMAC provider identifier.
-	ProviderCustomHMAC = "custom_hmac"
+	ProviderCustomHMAC = adapter.ProviderCustomHMAC
 
 	// MaxExternalEventIDLength bounds external_event_id length safely below
 	// PostgreSQL B-tree primary-key index row size limits (~2704 bytes).
-	MaxExternalEventIDLength = 256
+	MaxExternalEventIDLength = domain.MaxExternalIDLength
 
-	maxStripeSignatureHeaderBytes = 4096
-	maxStripeV1Signatures         = 16
-	maxCustomSignatureHeaderBytes = 256
-	maxCustomTimestampHeaderBytes = 64
+	maxStripeSignatureHeaderBytes = stripe.MaxSignatureHeaderBytes
+	maxStripeV1Signatures         = stripe.MaxV1Signatures
 	maxScrubbedHeaderValueBytes   = 1024
 	maxContentTypeBytes           = 256
 	maxJSONDepth                  = 64
 	defaultReplayWindow           = 5 * time.Minute
-
-	defaultCustomSignatureHeader = "X-Webhook-Signature"
-	defaultCustomTimestampHeader = "X-Webhook-Timestamp"
 )
 
 var (
 	// ErrInvalidSignature indicates missing, malformed or mismatched cryptographic signature.
-	ErrInvalidSignature = errors.New("invalid webhook signature")
+	ErrInvalidSignature = adapter.ErrInvalidSignature
 	// ErrTimestampExpired indicates a cryptographically valid webhook outside its replay window.
-	ErrTimestampExpired = errors.New("webhook timestamp outside replay window")
+	ErrTimestampExpired = adapter.ErrTimestampExpired
 	// ErrInvalidPayload indicates malformed JSON, invalid UTF-8, ambiguous keys or missing event ID.
-	ErrInvalidPayload = errors.New("invalid webhook payload")
+	ErrInvalidPayload = adapter.ErrInvalidPayload
 	// ErrUnsupportedProvider indicates an unrecognized source provider configuration.
 	ErrUnsupportedProvider = errors.New("unsupported webhook provider")
 )
 
-// CustomHMACConfig holds non-secret header configuration stored in sources.config
-// for custom_hmac sources. Event identity fields are always read from the
-// cryptographically authenticated JSON body, never from unsigned headers.
-type CustomHMACConfig struct {
-	SignatureHeader string `json:"signature_header"`
-	TimestampHeader string `json:"timestamp_header"`
-}
-
-// ParseCustomHMACConfig decodes sources.config JSON with safe defaults.
-func ParseCustomHMACConfig(raw []byte) (CustomHMACConfig, error) {
-	cfg := CustomHMACConfig{
-		SignatureHeader: defaultCustomSignatureHeader,
-		TimestampHeader: defaultCustomTimestampHeader,
-	}
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}")) || bytes.Equal(trimmed, []byte("null")) {
-		return cfg, nil
-	}
-	var parsed CustomHMACConfig
-	if err := json.Unmarshal(trimmed, &parsed); err != nil {
-		return CustomHMACConfig{}, fmt.Errorf("parse custom_hmac config: %w", err)
-	}
-	if s := strings.TrimSpace(parsed.SignatureHeader); s != "" {
-		cfg.SignatureHeader = s
-	}
-	if s := strings.TrimSpace(parsed.TimestampHeader); s != "" {
-		cfg.TimestampHeader = s
-	}
-	return cfg, nil
-}
-
-// VerifySignature verifies an inbound webhook's cryptographic signature and replay window
-// against exact wire bytes using constant-time equality across primary and optional secondary secrets.
-// Cryptographic HMAC validation runs before replay-window validation so unauthenticated callers
-// cannot probe per-source replay windows with forged signatures.
+// VerifySignature verifies an inbound webhook with the built-in adapter for provider,
+// using the same path as Service.Ingest.
 func VerifySignature(
 	provider string,
 	headers http.Header,
@@ -98,220 +61,61 @@ func VerifySignature(
 	sourceConfig []byte,
 	now time.Time,
 ) error {
-	var customCfg CustomHMACConfig
-	if provider == ProviderCustomHMAC {
-		var err error
-		customCfg, err = ParseCustomHMACConfig(sourceConfig)
-		if err != nil {
-			return fmt.Errorf("%w: %w", ErrInvalidSignature, err)
-		}
+	a, err := builtinAdapter(provider)
+	if err != nil {
+		return err
 	}
-	return VerifySignatureWithConfig(provider, headers, rawBody, primarySecret, secondarySecret, replayWindow, customCfg, now)
+	return verifyWithAdapter(context.Background(), a, adapter.VerifyInput{
+		Headers:         headers,
+		RawBody:         rawBody,
+		PrimarySecret:   primarySecret,
+		SecondarySecret: secondarySecret,
+		ReplayWindow:    replayWindow,
+		SourceConfig:    sourceConfig,
+		Now:             now,
+	})
 }
 
-// VerifySignatureWithConfig verifies an inbound webhook signature using a pre-parsed
-// CustomHMACConfig to avoid repeated JSON unmarshaling on the hot ingestion path.
-func VerifySignatureWithConfig(
-	provider string,
-	headers http.Header,
-	rawBody []byte,
-	primarySecret []byte,
-	secondarySecret []byte,
-	replayWindow time.Duration,
-	customCfg CustomHMACConfig,
-	now time.Time,
-) error {
-	if len(primarySecret) == 0 {
-		return ErrInvalidSignature
+func builtinAdapter(provider string) (adapter.ProviderAdapter, error) {
+	reg, err := NewBuiltinRegistry()
+	if err != nil {
+		return nil, err
 	}
-	if replayWindow <= 0 {
-		replayWindow = defaultReplayWindow
-	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
-
-	switch provider {
-	case ProviderStripe:
-		return verifyStripeSignature(headers, rawBody, primarySecret, secondarySecret, replayWindow, now)
-	case ProviderCustomHMAC:
-		if strings.TrimSpace(customCfg.SignatureHeader) == "" {
-			customCfg.SignatureHeader = defaultCustomSignatureHeader
-		}
-		if strings.TrimSpace(customCfg.TimestampHeader) == "" {
-			customCfg.TimestampHeader = defaultCustomTimestampHeader
-		}
-		return verifyCustomHMACSignature(customCfg, headers, rawBody, primarySecret, secondarySecret, replayWindow, now)
-	default:
-		return fmt.Errorf("%w: %q", ErrUnsupportedProvider, provider)
-	}
+	return resolveAdapter(reg, provider)
 }
 
-func verifyStripeSignature(
-	headers http.Header,
-	rawBody []byte,
-	primarySecret []byte,
-	secondarySecret []byte,
-	replayWindow time.Duration,
-	now time.Time,
-) error {
-	vals := headers.Values("Stripe-Signature")
-	if len(vals) != 1 {
-		return ErrInvalidSignature
+func resolveAdapter(reg *adapter.Registry, provider string) (adapter.ProviderAdapter, error) {
+	a, err := reg.Get(provider)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnsupportedProvider, err)
 	}
-	sigHeader := strings.TrimSpace(vals[0])
-	if sigHeader == "" || len(sigHeader) > maxStripeSignatureHeaderBytes {
-		return ErrInvalidSignature
-	}
-
-	var (
-		seenTS bool
-		tsStr  string
-		v1Sigs [][]byte
-	)
-	for part := range strings.SplitSeq(sigHeader, ",") {
-		part = strings.TrimSpace(part)
-		k, v, ok := strings.Cut(part, "=")
-		if !ok {
-			continue
-		}
-		k = strings.TrimSpace(k)
-		v = strings.TrimSpace(v)
-		switch k {
-		case "t":
-			if seenTS {
-				return ErrInvalidSignature
-			}
-			seenTS = true
-			tsStr = v
-		case "v1":
-			if len(v1Sigs) >= maxStripeV1Signatures {
-				return ErrInvalidSignature
-			}
-			decoded, err := hex.DecodeString(v)
-			if err != nil || len(decoded) != sha256.Size {
-				continue
-			}
-			v1Sigs = append(v1Sigs, decoded)
-		}
-	}
-
-	if tsStr == "" || len(v1Sigs) == 0 {
-		return ErrInvalidSignature
-	}
-
-	unixSec, err := strconv.ParseInt(tsStr, 10, 64)
-	if err != nil || unixSec <= 0 {
-		return ErrInvalidSignature
-	}
-
-	if !matchAnySecretHMAC(tsStr, rawBody, v1Sigs, primarySecret, secondarySecret) {
-		return ErrInvalidSignature
-	}
-
-	ts := time.Unix(unixSec, 0)
-	if ts.Before(now.Add(-replayWindow)) || ts.After(now.Add(replayWindow)) {
-		return ErrTimestampExpired
-	}
-	return nil
+	return a, nil
 }
 
-func verifyCustomHMACSignature(
-	cfg CustomHMACConfig,
-	headers http.Header,
-	rawBody []byte,
-	primarySecret []byte,
-	secondarySecret []byte,
-	replayWindow time.Duration,
-	now time.Time,
-) error {
-	sigVals := headers.Values(cfg.SignatureHeader)
-	tsVals := headers.Values(cfg.TimestampHeader)
-	if len(sigVals) != 1 || len(tsVals) != 1 {
+func verifyWithAdapter(ctx context.Context, a adapter.ProviderAdapter, input adapter.VerifyInput) error {
+	if len(input.PrimarySecret) == 0 {
 		return ErrInvalidSignature
 	}
-
-	rawSig := strings.TrimSpace(sigVals[0])
-	rawTS := strings.TrimSpace(tsVals[0])
-	if rawSig == "" || rawTS == "" || len(rawSig) > maxCustomSignatureHeaderBytes || len(rawTS) > maxCustomTimestampHeaderBytes {
-		return ErrInvalidSignature
+	if input.ReplayWindow <= 0 {
+		input.ReplayWindow = defaultReplayWindow
 	}
-
-	if len(rawSig) > len("sha256=") && strings.EqualFold(rawSig[:len("sha256=")], "sha256=") {
-		rawSig = rawSig[len("sha256="):]
+	err := a.VerifySignature(ctx, input)
+	if errors.Is(err, adapter.ErrInvalidSourceConfig) {
+		return fmt.Errorf("%w: %w", ErrInvalidSignature, err)
 	}
-	decodedSig, err := hex.DecodeString(rawSig)
-	if err != nil || len(decodedSig) != sha256.Size {
-		return ErrInvalidSignature
-	}
-
-	parsedTS, ok := parseFlexibleTimestamp(rawTS)
-	if !ok {
-		return ErrInvalidSignature
-	}
-
-	if !matchAnySecretHMAC(rawTS, rawBody, [][]byte{decodedSig}, primarySecret, secondarySecret) {
-		return ErrInvalidSignature
-	}
-
-	if parsedTS.Before(now.Add(-replayWindow)) || parsedTS.After(now.Add(replayWindow)) {
-		return ErrTimestampExpired
-	}
-	return nil
-}
-
-func parseFlexibleTimestamp(raw string) (time.Time, bool) {
-	if unixSec, err := strconv.ParseInt(raw, 10, 64); err == nil {
-		if unixSec <= 0 {
-			return time.Time{}, false
-		}
-		return time.Unix(unixSec, 0).UTC(), true
-	}
-	if ts, err := time.Parse(time.RFC3339Nano, raw); err == nil {
-		return ts.UTC(), true
-	}
-	return time.Time{}, false
-}
-
-func matchAnySecretHMAC(timestamp string, rawBody []byte, candidates [][]byte, primarySecret, secondarySecret []byte) bool {
-	primaryExpected := computeTimestampedHMAC(primarySecret, timestamp, rawBody)
-	for _, candidate := range candidates {
-		if subtle.ConstantTimeCompare(primaryExpected, candidate) == 1 {
-			return true
-		}
-	}
-	if len(secondarySecret) > 0 {
-		secondaryExpected := computeTimestampedHMAC(secondarySecret, timestamp, rawBody)
-		for _, candidate := range candidates {
-			if subtle.ConstantTimeCompare(secondaryExpected, candidate) == 1 {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func computeTimestampedHMAC(secret []byte, timestamp string, rawBody []byte) []byte {
-	mac := hmac.New(sha256.New, secret)
-	_, _ = mac.Write([]byte(timestamp))
-	_, _ = mac.Write([]byte{'.'})
-	_, _ = mac.Write(rawBody)
-	return mac.Sum(nil)
+	return err
 }
 
 // ComputeStripeSignatureHeader generates a valid Stripe-Signature header value
 // for tests and CLI simulation tooling.
 func ComputeStripeSignatureHeader(secret []byte, timestamp time.Time, rawBody []byte) string {
-	tsStr := strconv.FormatInt(timestamp.Unix(), 10)
-	mac := computeTimestampedHMAC(secret, tsStr, rawBody)
-	return fmt.Sprintf("t=%s,v1=%s", tsStr, hex.EncodeToString(mac))
+	return stripe.ComputeSignatureHeader(secret, timestamp, rawBody)
 }
 
 // ComputeCustomHMACSignature generates a hex-encoded timestamped HMAC-SHA256
 // signature (`sha256=<hex>`) for tests and CLI simulation tooling.
 func ComputeCustomHMACSignature(secret []byte, rawTimestamp string, rawBody []byte) string {
-	mac := computeTimestampedHMAC(secret, rawTimestamp, rawBody)
-	return "sha256=" + hex.EncodeToString(mac)
+	return customhmac.ComputeDefaultSignature(secret, rawTimestamp, rawBody)
 }
 
 // EventMetadata holds safe metadata extracted from an authenticated webhook body.
@@ -320,136 +124,109 @@ type EventMetadata struct {
 	ProviderEventType string
 }
 
-// ExtractEventMetadata performs single-pass strict JSON object decoding across
-// the entire payload (including nested objects and arrays), rejects duplicate keys
-// at every depth, case-variant top-level identity keys (e.g. "ID" or "TYPE"),
-// overlong event types and malformed Unicode escapes, then extracts external_event_id
-// and provider_event_type strictly from the authenticated JSON body.
-func ExtractEventMetadata(provider string, _ http.Header, rawBody, _ []byte) (EventMetadata, error) {
-	if provider != ProviderStripe && provider != ProviderCustomHMAC {
-		return EventMetadata{}, fmt.Errorf("%w: %q", ErrUnsupportedProvider, provider)
+// ExtractEventMetadata reads event identity with the built-in adapter for provider,
+// using the same path as Service.Ingest.
+func ExtractEventMetadata(provider string, headers http.Header, rawBody, sourceConfig []byte) (EventMetadata, error) {
+	a, err := builtinAdapter(provider)
+	if err != nil {
+		return EventMetadata{}, err
 	}
+	return extractWithAdapter(context.Background(), a, headers, rawBody, sourceConfig)
+}
 
-	trimmed := bytes.TrimSpace(rawBody)
-	if len(trimmed) == 0 {
-		return EventMetadata{}, fmt.Errorf("%w: empty body", ErrInvalidPayload)
-	}
-	if !utf8.Valid(trimmed) {
-		return EventMetadata{}, fmt.Errorf("%w: valid UTF-8 required", ErrInvalidPayload)
-	}
-	if trimmed[0] != '{' {
-		return EventMetadata{}, fmt.Errorf("%w: valid JSON object required", ErrInvalidPayload)
-	}
-	if err := validateJSONUnicodeEscapes(trimmed); err != nil {
-		return EventMetadata{}, fmt.Errorf("%w: %w", ErrInvalidPayload, err)
-	}
-
-	meta, err := parseStrictEventPayload(provider, trimmed)
+// extractWithAdapter reads event identity from a verified body. It applies the same strict
+// JSON rules to every provider and validates adapter output, because registered adapters
+// are not trusted to bound their identifiers.
+func extractWithAdapter(ctx context.Context, a adapter.ProviderAdapter, headers http.Header, rawBody, sourceConfig []byte) (EventMetadata, error) {
+	trimmed, err := validateJSONEnvelope(rawBody)
 	if err != nil {
 		return EventMetadata{}, fmt.Errorf("%w: %w", ErrInvalidPayload, err)
 	}
-
-	if meta.ExternalEventID == "" {
-		return EventMetadata{}, fmt.Errorf("%w: missing external event id", ErrInvalidPayload)
-	}
-	if len(meta.ExternalEventID) > MaxExternalEventIDLength {
-		return EventMetadata{}, fmt.Errorf("%w: external event id exceeds %d bytes", ErrInvalidPayload, MaxExternalEventIDLength)
-	}
-	if !isSafePostgresText(meta.ExternalEventID) {
-		return EventMetadata{}, fmt.Errorf("%w: external event id contains invalid UTF-8 or control characters", ErrInvalidPayload)
-	}
-
-	if meta.ProviderEventType != "" {
-		if len(meta.ProviderEventType) > MaxExternalEventIDLength {
-			return EventMetadata{}, fmt.Errorf("%w: event type exceeds %d bytes", ErrInvalidPayload, MaxExternalEventIDLength)
-		}
-		if !isSafePostgresText(meta.ProviderEventType) {
-			return EventMetadata{}, fmt.Errorf("%w: event type contains invalid UTF-8 or control characters", ErrInvalidPayload)
+	// customhmac.Adapter makes these checks while decoding, so only other adapters need the scan.
+	if _, strict := a.(customhmac.Adapter); !strict {
+		if docErr := validateStrictJSONDocument(trimmed); docErr != nil {
+			return EventMetadata{}, fmt.Errorf("%w: %w", ErrInvalidPayload, docErr)
 		}
 	}
 
+	eventID, err := a.ExtractEventID(ctx, adapter.ExtractInput{
+		Headers:      headers,
+		RawBody:      rawBody,
+		SourceConfig: sourceConfig,
+	})
+	if err != nil {
+		return EventMetadata{}, extractionError("extract event id", err)
+	}
+	class, err := a.ClassifyEvent(ctx, adapter.ClassifyInput{
+		Headers:      headers,
+		RawBody:      rawBody,
+		SourceConfig: sourceConfig,
+	})
+	if a.Provider() == ProviderStripe && errors.Is(err, ErrInvalidPayload) {
+		// A bad data.object must not drop an authenticated event: store it, normalization reports it.
+		var env struct{ Type string }
+		err = json.Unmarshal(trimmed, &env)
+		class.ProviderEventType = env.Type
+	}
+	if err != nil {
+		return EventMetadata{}, extractionError("classify event", err)
+	}
+
+	meta := EventMetadata{ExternalEventID: eventID, ProviderEventType: class.ProviderEventType}
+	if err := validateEventMetadata(meta); err != nil {
+		return EventMetadata{}, err
+	}
 	return meta, nil
 }
 
-// parseStrictEventPayload streams the entire JSON document in a single decoder pass,
-// rejecting duplicate keys at both top-level and nested objects, rejecting case-variant
-// aliases of "id" or "type" at top-level, bounding nesting depth and rejecting trailing tokens.
-func parseStrictEventPayload(provider string, trimmed []byte) (EventMetadata, error) {
+func extractionError(op string, err error) error {
+	if errors.Is(err, adapter.ErrInvalidSourceConfig) {
+		return fmt.Errorf("%w: %s: %w", ErrInvalidPayload, op, err)
+	}
+	return fmt.Errorf("%s: %w", op, err)
+}
+
+func validateEventMetadata(meta EventMetadata) error {
+	if err := domain.ValidateExternalID("external_event_id", meta.ExternalEventID, true); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidPayload, err)
+	}
+	if err := domain.ValidateExternalID("provider_event_type", meta.ProviderEventType, false); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidPayload, err)
+	}
+	return nil
+}
+
+// validateJSONEnvelope returns rawBody without surrounding whitespace after checking it is
+// UTF-8, starts a JSON object and has well-formed Unicode escapes.
+func validateJSONEnvelope(rawBody []byte) ([]byte, error) {
+	trimmed := bytes.TrimSpace(rawBody)
+	if len(trimmed) == 0 {
+		return nil, errors.New("empty body")
+	}
+	if !utf8.Valid(trimmed) {
+		return nil, errors.New("valid UTF-8 required")
+	}
+	if trimmed[0] != '{' {
+		return nil, errors.New("valid JSON object required")
+	}
+	if err := validateJSONUnicodeEscapes(trimmed); err != nil {
+		return nil, err
+	}
+	return trimmed, nil
+}
+
+// validateStrictJSONDocument checks duplicate keys at every nesting depth, bounds
+// nesting depth and rejects trailing tokens.
+func validateStrictJSONDocument(trimmed []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
-
-	tok, err := dec.Token()
-	if err != nil {
-		return EventMetadata{}, errors.New("invalid JSON body")
-	}
-	delim, ok := tok.(json.Delim)
-	if !ok || delim != '{' {
-		return EventMetadata{}, errors.New("valid JSON object required")
-	}
-
-	var meta EventMetadata
-	seenKeys := make(map[string]struct{}, 8)
-	for dec.More() {
-		keyTok, keyErr := dec.Token()
-		if keyErr != nil {
-			return EventMetadata{}, errors.New("invalid JSON object key")
-		}
-		key, isStr := keyTok.(string)
-		if !isStr {
-			return EventMetadata{}, errors.New("expected JSON string key")
-		}
-		if _, dup := seenKeys[key]; dup {
-			return EventMetadata{}, fmt.Errorf("duplicate JSON key %q", key)
-		}
-		seenKeys[key] = struct{}{}
-
-		if strings.EqualFold(key, "id") && key != "id" {
-			return EventMetadata{}, fmt.Errorf("ambiguous case-variant identity key %q", key)
-		}
-		if strings.EqualFold(key, "type") && key != "type" {
-			return EventMetadata{}, fmt.Errorf("ambiguous case-variant event type key %q", key)
-		}
-
-		switch key {
-		case "id":
-			idTok, tokErr := dec.Token()
-			if tokErr != nil {
-				return EventMetadata{}, errors.New("invalid event id value")
-			}
-			idStr, idErr := decodeIdentityToken(provider, idTok)
-			if idErr != nil {
-				return EventMetadata{}, idErr
-			}
-			meta.ExternalEventID = idStr
-		case "type":
-			typeTok, tokErr := dec.Token()
-			if tokErr != nil {
-				return EventMetadata{}, errors.New("invalid event type value")
-			}
-			typeStr, typeErr := decodeStrictStringToken(typeTok)
-			if typeErr != nil {
-				return EventMetadata{}, fmt.Errorf("invalid event type: %w", typeErr)
-			}
-			meta.ProviderEventType = typeStr
-		default:
-			if valErr := validateStrictJSONValue(dec, 1); valErr != nil {
-				return EventMetadata{}, valErr
-			}
-		}
-	}
-
-	endTok, err := dec.Token()
-	if err != nil {
-		return EventMetadata{}, errors.New("invalid JSON closing token")
-	}
-	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
-		return EventMetadata{}, errors.New("expected closing JSON brace")
+	if err := validateStrictJSONValue(dec, 0); err != nil {
+		return err
 	}
 	if _, eofErr := dec.Token(); !errors.Is(eofErr, io.EOF) {
-		return EventMetadata{}, errors.New("unexpected trailing JSON content")
+		return errors.New("unexpected trailing JSON content")
 	}
-
-	return meta, nil
+	return nil
 }
 
 func validateStrictJSONValue(dec *json.Decoder, depth int) error {
@@ -509,48 +286,6 @@ func validateStrictJSONValue(dec *json.Decoder, depth int) error {
 	default:
 		return errors.New("unexpected JSON delimiter")
 	}
-}
-
-func decodeIdentityToken(provider string, tok any) (string, error) {
-	if provider == ProviderStripe {
-		s, err := decodeStrictStringToken(tok)
-		if err != nil {
-			return "", fmt.Errorf("invalid Stripe event id: %w", err)
-		}
-		return s, nil
-	}
-	if tok == nil {
-		return "", nil
-	}
-	switch v := tok.(type) {
-	case string:
-		if strings.TrimSpace(v) != v {
-			return "", errors.New("unexpected leading or trailing whitespace in event id")
-		}
-		return v, nil
-	case json.Number:
-		s := v.String()
-		if strings.ContainsAny(s, ".eE") {
-			return "", errors.New("non-integer numeric id is not allowed")
-		}
-		return s, nil
-	default:
-		return "", errors.New("expected JSON string or integer for event id")
-	}
-}
-
-func decodeStrictStringToken(tok any) (string, error) {
-	if tok == nil {
-		return "", nil
-	}
-	s, ok := tok.(string)
-	if !ok {
-		return "", errors.New("expected JSON string")
-	}
-	if strings.TrimSpace(s) != s {
-		return "", errors.New("unexpected leading or trailing whitespace")
-	}
-	return s, nil
 }
 
 // validateJSONUnicodeEscapes rejects malformed \uXXXX escapes and unpaired UTF-16

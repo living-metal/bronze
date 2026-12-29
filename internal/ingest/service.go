@@ -15,6 +15,7 @@ import (
 	"github.com/riverqueue/river"
 	"github.com/riverqueue/river/rivertype"
 
+	"github.com/living-metal/bronze/internal/adapter"
 	"github.com/living-metal/bronze/internal/crypto"
 	"github.com/living-metal/bronze/internal/db"
 	"github.com/living-metal/bronze/internal/db/sqlcgen"
@@ -245,12 +246,14 @@ type Result struct {
 // rate-limited refresh on rotation mismatch, live DB revision enforcement and
 // single-tx zero-drop persistence.
 type Service struct {
-	cache *SourceCache
-	store Store
-	now   func() time.Time
+	cache    *SourceCache
+	store    Store
+	registry *adapter.Registry
+	now      func() time.Time
 }
 
-// NewService constructs an ingestion Service from a SourceCache and Store.
+// NewService constructs an ingestion Service from a SourceCache and Store, using the
+// adapter registry configured in SourceCacheOptions.
 func NewService(cache *SourceCache, store Store, now func() time.Time) (*Service, error) {
 	if cache == nil {
 		return nil, errors.New("source cache must not be nil")
@@ -262,9 +265,10 @@ func NewService(cache *SourceCache, store Store, now func() time.Time) (*Service
 		now = time.Now
 	}
 	return &Service{
-		cache: cache,
-		store: store,
-		now:   now,
+		cache:    cache,
+		store:    store,
+		registry: cache.registry,
+		now:      now,
 	}, nil
 }
 
@@ -317,7 +321,7 @@ func (s *Service) Ingest(ctx context.Context, sourceID uuid.UUID, headers http.H
 	}
 
 	now := s.now()
-	verifyErr := s.verifyAgainstSource(cached, headers, rawBody, now)
+	verifyErr := s.verifyAgainstSource(ctx, cached, headers, rawBody, now)
 	if errors.Is(verifyErr, ErrInvalidSignature) && fromCache {
 		refreshed, didRefresh, refreshErr := s.cache.RefreshIfAllowed(ctx, sourceID, cached.Generation)
 		if refreshErr != nil {
@@ -340,7 +344,7 @@ func (s *Service) Ingest(ctx context.Context, sourceID uuid.UUID, headers http.H
 		if cached.Context.Status == "paused" {
 			return Result{}, ErrSourcePaused
 		}
-		verifyErr = s.verifyAgainstSource(cached, headers, rawBody, now)
+		verifyErr = s.verifyAgainstSource(ctx, cached, headers, rawBody, now)
 	}
 	if verifyErr != nil {
 		return Result{}, verifyErr
@@ -355,7 +359,7 @@ func (s *Service) Ingest(ctx context.Context, sourceID uuid.UUID, headers http.H
 	requestID := logging.RequestIDFromContext(ctx)
 
 	for attempt := range 2 {
-		meta, metaErr := ExtractEventMetadata(cached.Context.Provider, headers, rawBody, cached.Context.Config)
+		meta, metaErr := s.extractMetadata(ctx, cached, headers, rawBody)
 		if metaErr != nil {
 			return Result{}, metaErr
 		}
@@ -410,7 +414,7 @@ func (s *Service) Ingest(ctx context.Context, sourceID uuid.UUID, headers http.H
 			if cached.Context.Status == "paused" {
 				return Result{}, ErrSourcePaused
 			}
-			if reVerifyErr := s.verifyAgainstSource(cached, headers, rawBody, s.now()); reVerifyErr != nil {
+			if reVerifyErr := s.verifyAgainstSource(ctx, cached, headers, rawBody, s.now()); reVerifyErr != nil {
 				return Result{}, reVerifyErr
 			}
 			continue
@@ -422,16 +426,26 @@ func (s *Service) Ingest(ctx context.Context, sourceID uuid.UUID, headers http.H
 	return Result{}, ErrStaleSourceRevision
 }
 
-func (s *Service) verifyAgainstSource(cached CachedSource, headers http.Header, rawBody []byte, now time.Time) error {
-	window := time.Duration(cached.Context.ReplayWindowSeconds) * time.Second
-	return VerifySignatureWithConfig(
-		cached.Context.Provider,
-		headers,
-		rawBody,
-		cached.PrimarySecret,
-		cached.SecondarySecret,
-		window,
-		cached.CustomConfig,
-		now,
-	)
+func (s *Service) verifyAgainstSource(ctx context.Context, cached CachedSource, headers http.Header, rawBody []byte, now time.Time) error {
+	a, err := resolveAdapter(s.registry, cached.Context.Provider)
+	if err != nil {
+		return err
+	}
+	return verifyWithAdapter(ctx, a, adapter.VerifyInput{
+		Headers:         headers,
+		RawBody:         rawBody,
+		PrimarySecret:   cached.PrimarySecret,
+		SecondarySecret: cached.SecondarySecret,
+		ReplayWindow:    time.Duration(cached.Context.ReplayWindowSeconds) * time.Second,
+		SourceConfig:    cached.Context.Config,
+		Now:             now,
+	})
+}
+
+func (s *Service) extractMetadata(ctx context.Context, cached CachedSource, headers http.Header, rawBody []byte) (EventMetadata, error) {
+	a, err := resolveAdapter(s.registry, cached.Context.Provider)
+	if err != nil {
+		return EventMetadata{}, err
+	}
+	return extractWithAdapter(ctx, a, headers, rawBody, cached.Context.Config)
 }

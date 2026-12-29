@@ -19,6 +19,7 @@ import (
 	"github.com/living-metal/bronze/internal/crypto"
 	"github.com/living-metal/bronze/internal/db"
 	"github.com/living-metal/bronze/internal/ingest"
+	"github.com/living-metal/bronze/internal/ledger"
 	"github.com/living-metal/bronze/internal/probe"
 	"github.com/living-metal/bronze/internal/queue"
 )
@@ -53,6 +54,7 @@ func newServeCmd(rootOpts *rootOptions) *cobra.Command {
 				readiness     api.ReadinessChecker
 				ingester      api.Ingester
 				authenticator api.KeyAuthenticator
+				ledgerStore   ledger.QueryStore
 			)
 
 			if !cfg.DatabaseURL.IsEmpty() {
@@ -76,6 +78,11 @@ func newServeCmd(rootOpts *rootOptions) *cobra.Command {
 					return fmt.Errorf("init api key authenticator: %w", err)
 				}
 
+				ledgerStore, err = ledger.NewPostgresQueryStore(pool)
+				if err != nil {
+					return fmt.Errorf("init ledger query store: %w", err)
+				}
+
 				riverClient, riverErr := queue.NewInsertOnlyClient(pool, queue.Config{
 					Schema: cfg.RiverSchema,
 					Logger: logger,
@@ -94,9 +101,15 @@ func newServeCmd(rootOpts *rootOptions) *cobra.Command {
 						return fmt.Errorf("init encryption keyring: %w", krErr)
 					}
 
+					registry, regErr := ingest.NewBuiltinRegistry()
+					if regErr != nil {
+						return fmt.Errorf("init adapter registry: %w", regErr)
+					}
+
 					ingesterSvc, svcErr := ingest.NewPostgresService(pool, riverClient, keyring, ingest.SourceCacheOptions{
 						TTL:             cfg.SourceCacheTTL,
 						RefreshCooldown: cfg.SourceRefreshCooldown,
+						Registry:        registry,
 					})
 					if svcErr != nil {
 						return fmt.Errorf("init ingestion service: %w", svcErr)
@@ -134,6 +147,7 @@ func newServeCmd(rootOpts *rootOptions) *cobra.Command {
 				Readiness:           readiness,
 				Ingester:            ingester,
 				Authenticator:       authenticator,
+				Ledger:              ledgerStore,
 				MaxIngestBodyBytes:  cfg.MaxIngestBodyBytes,
 				MaxConcurrentIngest: cfg.MaxConcurrentIngest,
 				IngestTimeout:       cfg.IngestTimeout,

@@ -98,6 +98,7 @@ func requiredScopeForAPIRequest(method, path string) (scope string, protected bo
 		return "replay", true
 	case path == "/v1/events" || strings.HasPrefix(path, "/v1/events/"),
 		path == "/v1/transactions" || strings.HasPrefix(path, "/v1/transactions/"),
+		path == "/v1/observations" || strings.HasPrefix(path, "/v1/observations/"),
 		path == "/v1/deliveries" || strings.HasPrefix(path, "/v1/deliveries/"):
 		if isReadMethod {
 			return "read", true

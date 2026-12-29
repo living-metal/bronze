@@ -19,12 +19,12 @@ const (
 	// DefaultSchema is the isolated Postgres schema used by River tables.
 	DefaultSchema = "river"
 	// DefaultQueueMaxWorkers is the baseline concurrency for the default worker queue.
-	// Combined with DefaultFetchCooldown (20 ms), one worker process can fetch up to
-	// 10,000 jobs/s theoretically, comfortably exceeding the 2,000 sustained / 5,000 burst targets.
-	DefaultQueueMaxWorkers = 200
+	// With DefaultFetchCooldown (5 ms), fetching caps one worker process at 6,400 jobs/s;
+	// job duration and the database pool usually set a lower limit.
+	DefaultQueueMaxWorkers = 32
 	// DefaultFetchCooldown caps minimum spacing between River job fetches so one worker
 	// process is not artificially bottlenecked at River's 100 ms default.
-	DefaultFetchCooldown = 20 * time.Millisecond
+	DefaultFetchCooldown = 5 * time.Millisecond
 	// DefaultJobTimeout bounds individual River job execution time.
 	DefaultJobTimeout = 1 * time.Minute
 	// DefaultRescueStuckJobsAfter bounds how long a job from a hard-crashed worker remains
@@ -53,19 +53,6 @@ type NoopWorker struct {
 // Work completes a NoopJobArgs job without side effects.
 func (NoopWorker) Work(_ context.Context, _ *river.Job[NoopJobArgs]) error {
 	return nil
-}
-
-// NewDefaultWorkers builds a River Workers bundle containing only baseline system workers.
-// Normalization jobs (ingest.normalize_raw_event) are intentionally NOT registered here so
-// v0.1.0 workers never consume and discard queued raw events before v0.2.0 wires normalization.
-func NewDefaultWorkers() *river.Workers {
-	return NewDefaultWorkersWithLogger(nil)
-}
-
-// NewDefaultWorkersWithLogger builds a River Workers bundle containing only baseline system
-// workers wired to the provided slog.Logger.
-func NewDefaultWorkersWithLogger(logger *slog.Logger) *river.Workers {
-	return NewWorkers(logger, nil)
 }
 
 // NewWorkers builds a River Workers bundle with the given slog.Logger.
@@ -143,6 +130,9 @@ func NewWorkerConfig(workers *river.Workers, cfg Config) *river.Config {
 		SoftStopTimeout:        cfg.SoftStopTimeout,
 		Queues:                 queues,
 		Workers:                workers,
+		// Workers run as bronze_app, but REINDEX requires the index owner (bronze_migrator).
+		// Empty disables reindexing; nil would restore River's default index list.
+		ReindexerIndexNames: []string{},
 	}
 }
 

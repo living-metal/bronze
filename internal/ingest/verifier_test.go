@@ -186,6 +186,18 @@ func TestExtractEventMetadataAndScrubHeaders(t *testing.T) {
 		}
 	}
 
+	// Authenticated Stripe events with an identity are kept even when they cannot be classified.
+	for body, wantType := range map[string]string{
+		`{"id":"evt_1","type":"charge.succeeded"}`:                      "charge.succeeded",
+		`{"id":"evt_1","type":"refund.updated","data":{"object":null}}`: "refund.updated",
+		`{"id":"evt_1"}`: "",
+	} {
+		got, keepErr := ExtractEventMetadata(ProviderStripe, http.Header{}, []byte(body), nil)
+		if keepErr != nil || got != (EventMetadata{ExternalEventID: "evt_1", ProviderEventType: wantType}) {
+			t.Errorf("ExtractEventMetadata(%s) = (%+v, %v), want evt_1 with type %q", body, got, keepErr, wantType)
+		}
+	}
+
 	hdrs := http.Header{}
 	hdrs.Set("Content-Type", "application/json")
 	hdrs.Set("User-Agent", "Stripe/1.0")
@@ -211,5 +223,48 @@ func TestExtractEventMetadataAndScrubHeaders(t *testing.T) {
 	}
 	if _, hasEventID := decoded["x-webhook-event-id"]; hasEventID {
 		t.Fatal("ScrubHeaders unexpectedly persisted unsigned X-Webhook-Event-Id")
+	}
+}
+
+func TestExtractEventMetadataCustomHMACIdentityRules(t *testing.T) {
+	t.Parallel()
+
+	const (
+		typeOnly = `{"mapping":{"event_type":"$.meta.kind"}}`
+		idOnly   = `{"mapping":{"external_event_id":"$.meta.id"}}`
+	)
+	for _, tc := range []struct {
+		name, cfg, body string
+		wantID          string // empty means ErrInvalidPayload
+	}{
+		{name: "zero id", body: `{"id":0}`, wantID: "0"},
+		{name: "integer id", body: `{"id":42}`, wantID: "42"},
+		{name: "integer id, type mapped", cfg: typeOnly, body: `{"id":42,"meta":{"kind":"PING"}}`, wantID: "42"},
+		{name: "negative id", body: `{"id": -42}`},
+		{name: "negative zero id", body: `{"id":-0}`},
+		{name: "negative id, type mapped", cfg: typeOnly, body: `{"id":-42,"meta":{"kind":"PING"}}`},
+		{name: "negative id, id mapped", cfg: idOnly, body: `{"meta":{"id":-42}}`},
+		{name: "leading zero id", body: `{"id":01}`},
+		{name: "plus sign id", body: `{"id":+1}`},
+		{name: "float id", body: `{"id":1.0}`},
+		{name: "exponent id", body: `{"id":1e3}`},
+		{name: "whitespace-padded id", body: `{"id":" evt_1"}`},
+		{name: "whitespace-padded type", body: `{"id":"evt_1","type":"PING "}`},
+		{name: "null id", body: `{"id":null}`},
+		{name: "ID variant, type mapped", cfg: typeOnly, body: `{"id":"evt_1","ID":"evt_2","meta":{"kind":"PING"}}`},
+		{name: "ID only, type mapped", cfg: typeOnly, body: `{"ID":"evt_1","meta":{"kind":"PING"}}`},
+		{name: "TYPE variant, id mapped", cfg: idOnly, body: `{"type":"PING","TYPE":"x","meta":{"id":"evt_1"}}`},
+		{name: "ID variant ignored when id mapped", cfg: idOnly, body: `{"ID":"x","meta":{"id":"evt_1"}}`, wantID: "evt_1"},
+	} {
+		meta, err := ExtractEventMetadata(ProviderCustomHMAC, nil, []byte(tc.body), []byte(tc.cfg))
+		if tc.wantID == "" {
+			if !errors.Is(err, ErrInvalidPayload) {
+				t.Errorf("%s: ExtractEventMetadata() = (%+v, %v), want ErrInvalidPayload", tc.name, meta, err)
+			}
+			continue
+		}
+		if err != nil || meta.ExternalEventID != tc.wantID {
+			t.Errorf("%s: ExtractEventMetadata() = (%+v, %v), want id %q", tc.name, meta, err, tc.wantID)
+		}
 	}
 }

@@ -211,12 +211,40 @@ SELECT
     ELSE false
   END AS can_read_tenants,
   CASE
+    WHEN to_regclass('public.canonical_events') IS NOT NULL
+    THEN has_table_privilege(current_user, 'public.canonical_events', 'SELECT')
+      AND has_table_privilege(current_user, 'public.canonical_events', 'INSERT')
+    ELSE false
+  END AS can_use_canonical_events,
+  CASE
+    WHEN to_regclass('public.ledger_entries') IS NOT NULL
+    THEN has_table_privilege(current_user, 'public.ledger_entries', 'SELECT')
+      AND has_table_privilege(current_user, 'public.ledger_entries', 'INSERT')
+    ELSE false
+  END AS can_use_ledger_entries,
+  CASE
+    WHEN to_regclass('public.transactions') IS NOT NULL
+    THEN has_table_privilege(current_user, 'public.transactions', 'SELECT')
+      AND has_table_privilege(current_user, 'public.transactions', 'INSERT')
+      AND has_table_privilege(current_user, 'public.transactions', 'UPDATE')
+    ELSE false
+  END AS can_use_transactions,
+  CASE
     WHEN to_regclass($1 || '.river_job') IS NOT NULL
     THEN has_table_privilege(current_user, $1 || '.river_job', 'SELECT')
       AND has_table_privilege(current_user, $1 || '.river_job', 'INSERT')
       AND has_table_privilege(current_user, $1 || '.river_job', 'UPDATE')
+      AND has_table_privilege(current_user, $1 || '.river_job', 'DELETE')
     ELSE false
   END AS can_use_river_job,
+  CASE
+    WHEN to_regclass($1 || '.river_leader') IS NOT NULL
+    THEN has_table_privilege(current_user, $1 || '.river_leader', 'SELECT')
+      AND has_table_privilege(current_user, $1 || '.river_leader', 'INSERT')
+      AND has_table_privilege(current_user, $1 || '.river_leader', 'UPDATE')
+      AND has_table_privilege(current_user, $1 || '.river_leader', 'DELETE')
+    ELSE false
+  END AS can_use_river_leader,
   CASE
     WHEN to_regclass($1 || '.river_job_id_seq') IS NOT NULL
     THEN has_sequence_privilege(current_user, $1 || '.river_job_id_seq', 'USAGE')
@@ -241,18 +269,22 @@ func VerifyRuntimeReadiness(ctx context.Context, q RowQuerier, riverSchema strin
 	}
 
 	var (
-		roleName         string
-		superUser        bool
-		bypassRLS        bool
-		canResolveSource bool
-		canAuthAPIKey    bool
-		canLockTenant    bool
-		canUseRawEvents  bool
-		canUseDedup      bool
-		canUseSources    bool
-		canReadTenants   bool
-		canUseRiverJob   bool
-		canUseRiverSeq   bool
+		roleName              string
+		superUser             bool
+		bypassRLS             bool
+		canResolveSource      bool
+		canAuthAPIKey         bool
+		canLockTenant         bool
+		canUseRawEvents       bool
+		canUseDedup           bool
+		canUseSources         bool
+		canReadTenants        bool
+		canUseCanonicalEvents bool
+		canUseLedgerEntries   bool
+		canUseTransactions    bool
+		canUseRiverJob        bool
+		canUseRiverLeader     bool
+		canUseRiverSeq        bool
 	)
 	if err := q.QueryRow(ctx, verifyRuntimeReadinessSQL, schema).Scan(
 		&roleName,
@@ -265,7 +297,11 @@ func VerifyRuntimeReadiness(ctx context.Context, q RowQuerier, riverSchema strin
 		&canUseDedup,
 		&canUseSources,
 		&canReadTenants,
+		&canUseCanonicalEvents,
+		&canUseLedgerEntries,
+		&canUseTransactions,
 		&canUseRiverJob,
+		&canUseRiverLeader,
 		&canUseRiverSeq,
 	); err != nil {
 		return fmt.Errorf("verify postgres runtime readiness: %w", err)
@@ -298,8 +334,20 @@ func VerifyRuntimeReadiness(ctx context.Context, q RowQuerier, riverSchema strin
 	if !canReadTenants {
 		return errors.New("missing SELECT privilege on public.tenants; run bronze migrate up")
 	}
+	if !canUseCanonicalEvents {
+		return errors.New("missing SELECT/INSERT privileges on public.canonical_events; run bronze migrate up")
+	}
+	if !canUseLedgerEntries {
+		return errors.New("missing SELECT/INSERT privileges on public.ledger_entries; run bronze migrate up")
+	}
+	if !canUseTransactions {
+		return errors.New("missing SELECT/INSERT/UPDATE privileges on public.transactions; run bronze migrate up")
+	}
 	if !canUseRiverJob {
-		return fmt.Errorf("missing SELECT/INSERT/UPDATE privileges on %s.river_job; run bronze migrate up", schema)
+		return fmt.Errorf("missing SELECT/INSERT/UPDATE/DELETE privileges on %s.river_job; run bronze migrate up", schema)
+	}
+	if !canUseRiverLeader {
+		return fmt.Errorf("missing SELECT/INSERT/UPDATE/DELETE privileges on %s.river_leader; run bronze migrate up", schema)
 	}
 	if !canUseRiverSeq {
 		return fmt.Errorf("missing USAGE/SELECT privileges on %s.river_job_id_seq; run bronze migrate up", schema)
