@@ -901,19 +901,33 @@ func TestRLSIntegration_AppendOnlyDedupAndRiverTx(t *testing.T) {
 		t.Fatalf("partitioned inserts failed: %v", txErr)
 	}
 
-	// Verify rows landed in the expected child partitions.
-	var marchCount, defaultCount int
-	if err := pools.migrator.QueryRow(ctx, "SELECT count(*) FROM public.raw_events_y2026m03 WHERE id = $1", marchRawID).Scan(&marchCount); err != nil {
-		t.Fatalf("count row in raw_events_y2026m03: %v", err)
+	// Verify rows landed in the expected physical child partitions via tableoid under parent RLS.
+	if txErr := db.WithTenantTx(ctx, pools.app, tc, func(txCtx context.Context, tx pgx.Tx) error {
+		var marchPart, defaultPart string
+		if qErr := tx.QueryRow(txCtx, "SELECT tableoid::regclass::text FROM public.raw_events WHERE id = $1", marchRawID).Scan(&marchPart); qErr != nil {
+			return fmt.Errorf("inspect tableoid for marchRawID: %w", qErr)
+		}
+		if marchPart != "raw_events_y2026m03" && marchPart != "public.raw_events_y2026m03" {
+			return fmt.Errorf("marchRawID landed in partition %q, want raw_events_y2026m03", marchPart)
+		}
+		if qErr := tx.QueryRow(txCtx, "SELECT tableoid::regclass::text FROM public.raw_events WHERE id = $1", defaultRawID).Scan(&defaultPart); qErr != nil {
+			return fmt.Errorf("inspect tableoid for defaultRawID: %w", qErr)
+		}
+		if defaultPart != "raw_events_default" && defaultPart != "public.raw_events_default" {
+			return fmt.Errorf("defaultRawID landed in partition %q, want raw_events_default", defaultPart)
+		}
+		return nil
+	}); txErr != nil {
+		t.Fatalf("verify partition routing failed: %v", txErr)
 	}
-	if marchCount != 1 {
-		t.Fatalf("raw_events_y2026m03 count = %d, want 1", marchCount)
+
+	// Direct SELECT on child partitions as bronze_migrator sees 0 rows under child FORCE ROW LEVEL SECURITY.
+	var ownerChildCount int
+	if err := pools.migrator.QueryRow(ctx, "SELECT count(*) FROM public.raw_events_y2026m03 WHERE id = $1", marchRawID).Scan(&ownerChildCount); err != nil {
+		t.Fatalf("direct child SELECT as bronze_migrator: %v", err)
 	}
-	if err := pools.migrator.QueryRow(ctx, "SELECT count(*) FROM public.raw_events_default WHERE id = $1", defaultRawID).Scan(&defaultCount); err != nil {
-		t.Fatalf("count row in raw_events_default: %v", err)
-	}
-	if defaultCount != 1 {
-		t.Fatalf("raw_events_default count = %d, want 1", defaultCount)
+	if ownerChildCount != 0 {
+		t.Fatalf("direct child SELECT as bronze_migrator returned %d rows, want 0 under child FORCE RLS", ownerChildCount)
 	}
 
 	// Direct SELECT on child partitions as bronze_app must be denied (42501); access must go via RLS parent.
