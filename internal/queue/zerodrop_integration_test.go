@@ -130,11 +130,8 @@ func setupZeroDropPools(t *testing.T) (migratorPool, appPool *pgxpool.Pool) {
 	}
 	t.Cleanup(migratorPool.Close)
 
-	if migrateErr := db.MigrateUp(ctx, migratorPool, db.MigrateOptions{
-		MigrationsFS: migrations.FS,
-		RiverSchema:  db.DefaultRiverSchema,
-	}); migrateErr != nil {
-		t.Fatalf("MigrateUp() error = %v", migrateErr)
+	if roleErr := db.VerifyMigratorRole(ctx, migratorPool); roleErr != nil {
+		t.Fatalf("VerifyMigratorRole() error = %v", roleErr)
 	}
 
 	appPool, err = db.NewPool(ctx, db.PoolConfig{DatabaseURL: config.Secret(appURL), MaxConns: 12, MinConns: 2})
@@ -145,6 +142,16 @@ func setupZeroDropPools(t *testing.T) (migratorPool, appPool *pgxpool.Pool) {
 
 	if roleErr := db.VerifyAppRole(ctx, appPool); roleErr != nil {
 		t.Fatalf("VerifyAppRole() error = %v", roleErr)
+	}
+	if dbErr := db.VerifyDisposableTestDB(ctx, migratorPool, appPool); dbErr != nil {
+		t.Fatalf("VerifyDisposableTestDB() error = %v", dbErr)
+	}
+
+	if migrateErr := db.MigrateUp(ctx, migratorPool, db.MigrateOptions{
+		MigrationsFS: migrations.FS,
+		RiverSchema:  db.DefaultRiverSchema,
+	}); migrateErr != nil {
+		t.Fatalf("MigrateUp() error = %v", migrateErr)
 	}
 
 	return migratorPool, appPool
@@ -702,6 +709,13 @@ func TestZeroDropHelperWorkerProcess(t *testing.T) {
 		t.Fatalf("helper connect app pool: %v", err)
 	}
 	defer appPool.Close()
+
+	if roleErr := db.VerifyAppRole(ctx, appPool); roleErr != nil {
+		t.Fatalf("helper VerifyAppRole: %v", roleErr)
+	}
+	if dbErr := db.VerifyDisposableTestDBSingle(ctx, appPool); dbErr != nil {
+		t.Fatalf("helper VerifyDisposableTestDBSingle: %v", dbErr)
+	}
 
 	workers := queue.NewWorkers(nil, func(jobCtx context.Context, args queue.NormalizeRawEventArgs) error {
 		if args.SourceID != targetSourceID {

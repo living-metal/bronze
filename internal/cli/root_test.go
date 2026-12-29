@@ -76,7 +76,13 @@ func TestCLIRejectsUnexpectedArgsAndEmptyMigrationsDir(t *testing.T) {
 	}
 
 	emptyDir := t.TempDir()
-	if _, _, err := resolveMigrationsFS(emptyDir); err == nil {
+	if _, _, err := resolveMigrationsFS(emptyDir, true); err == nil {
 		t.Fatalf("resolveMigrationsFS(%q) succeeded on empty dir, want ErrNoSQLMigrations", emptyDir)
+	}
+	if _, _, err := resolveMigrationsFS("", true); err == nil {
+		t.Fatal("resolveMigrationsFS explicit empty --dir succeeded, want error")
+	}
+	if _, _, err := resolveMigrationsFS("   ", true); err == nil {
+		t.Fatal("resolveMigrationsFS explicit blank --dir succeeded, want error")
 	}
 }

@@ -27,6 +27,7 @@ type Querier interface {
 	ListAPIKeys(ctx context.Context) ([]ListAPIKeysRow, error)
 	ListRawEvents(ctx context.Context, limit int32) ([]ListRawEventsRow, error)
 	ListSources(ctx context.Context) ([]ListSourcesRow, error)
+	LockTenantForIngest(ctx context.Context) (string, error)
 	RevokeAPIKey(ctx context.Context, id uuid.UUID) (RevokeAPIKeyRow, error)
 	RotateSourceSecrets(ctx context.Context, arg RotateSourceSecretsParams) (RotateSourceSecretsRow, error)
 }

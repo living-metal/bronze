@@ -19,11 +19,10 @@ SELECT
   s.key_version,
   s.secondary_key_version,
   s.replay_window_seconds,
-  s.updated_at,
-  t.status AS tenant_status
+  s.updated_at
 FROM public.sources s
-INNER JOIN public.tenants t ON t.id = s.tenant_id
 WHERE s.id = $1
+FOR SHARE OF s
 `
 
 type CheckSourceForIngestRow struct {
@@ -32,7 +31,6 @@ type CheckSourceForIngestRow struct {
 	SecondaryKeyVersion *int32    `json:"secondary_key_version"`
 	ReplayWindowSeconds int32     `json:"replay_window_seconds"`
 	UpdatedAt           time.Time `json:"updated_at"`
-	TenantStatus        string    `json:"tenant_status"`
 }
 
 func (q *Queries) CheckSourceForIngest(ctx context.Context, id uuid.UUID) (CheckSourceForIngestRow, error) {
@@ -44,7 +42,6 @@ func (q *Queries) CheckSourceForIngest(ctx context.Context, id uuid.UUID) (Check
 		&i.SecondaryKeyVersion,
 		&i.ReplayWindowSeconds,
 		&i.UpdatedAt,
-		&i.TenantStatus,
 	)
 	return i, err
 }
@@ -305,6 +302,17 @@ func (q *Queries) ListSources(ctx context.Context) ([]ListSourcesRow, error) {
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockTenantForIngest = `-- name: LockTenantForIngest :one
+SELECT COALESCE(public.lock_tenant_for_ingest(), '')::text AS tenant_status
+`
+
+func (q *Queries) LockTenantForIngest(ctx context.Context) (string, error) {
+	row := q.db.QueryRow(ctx, lockTenantForIngest)
+	var tenant_status string
+	err := row.Scan(&tenant_status)
+	return tenant_status, err
 }
 
 const rotateSourceSecrets = `-- name: RotateSourceSecrets :one

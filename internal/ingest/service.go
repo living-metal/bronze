@@ -29,6 +29,11 @@ var (
 	// ErrStaleSourceRevision indicates the cached source revision changed in PostgreSQL
 	// before acceptance committed, requiring a fresh load and signature re-verification.
 	ErrStaleSourceRevision = errors.New("webhook source revision is stale")
+	// ErrSourceRefreshThrottled indicates signature verification failed against a cached
+	// source while its refresh cooldown was active, so secret freshness could not be
+	// confirmed. Inbound HTTP handlers return a retryable 503 Retry-After instead of a
+	// permanent 401 that could break legitimate secret rotations.
+	ErrSourceRefreshThrottled = errors.New("webhook source refresh temporarily throttled")
 )
 
 // JobInserter is the minimal transactional River enqueue interface satisfied by *river.Client[pgx.Tx].
@@ -108,6 +113,20 @@ func (s *PostgresStore) PersistWebhook(ctx context.Context, params PersistParams
 	if err := db.WithTenantTx(ctx, s.pool, params.TenantContext, func(txCtx context.Context, tx pgx.Tx) error {
 		q := sqlcgen.New(tx)
 
+		// Acquire transaction-scoped FOR SHARE locks in parent -> child order (tenants, then sources)
+		// so concurrent tenant suspension, source pause/disable or secret revocation cannot commit
+		// between eligibility verification and receipt acceptance.
+		tenantStatus, tenantErr := q.LockTenantForIngest(txCtx)
+		if tenantErr != nil {
+			if errors.Is(tenantErr, pgx.ErrNoRows) {
+				return ErrSourceNotFound
+			}
+			return fmt.Errorf("lock tenant for ingest: %w", tenantErr)
+		}
+		if tenantStatus != "active" {
+			return ErrSourceNotFound
+		}
+
 		liveSource, checkErr := q.CheckSourceForIngest(txCtx, params.SourceID)
 		if checkErr != nil {
 			if errors.Is(checkErr, pgx.ErrNoRows) {
@@ -115,7 +134,7 @@ func (s *PostgresStore) PersistWebhook(ctx context.Context, params PersistParams
 			}
 			return fmt.Errorf("check source eligibility: %w", checkErr)
 		}
-		if liveSource.TenantStatus != "active" || liveSource.Status == "disabled" {
+		if liveSource.Status == "disabled" {
 			return ErrSourceNotFound
 		}
 		if liveSource.Status == "paused" {
@@ -270,6 +289,11 @@ func NewPostgresService(
 	return NewService(cache, store, cacheOpts.Now)
 }
 
+// StartCachePruner launches periodic background eviction of expired cached signing secrets.
+func (s *Service) StartCachePruner(ctx context.Context, interval time.Duration) func() {
+	return s.cache.StartBackgroundPruner(ctx, interval)
+}
+
 // Ingest verifies and atomically persists a raw webhook delivery.
 func (s *Service) Ingest(ctx context.Context, sourceID uuid.UUID, headers http.Header, rawBody []byte) (Result, error) {
 	if sourceID == uuid.Nil {
@@ -304,13 +328,14 @@ func (s *Service) Ingest(ctx context.Context, sourceID uuid.UUID, headers http.H
 			)
 			return Result{}, ErrInvalidSignature
 		}
-		if didRefresh {
-			cached = refreshed
-			if cached.Context.Status == "paused" {
-				return Result{}, ErrSourcePaused
-			}
-			verifyErr = s.verifyAgainstSource(cached, headers, rawBody, now)
+		if !didRefresh {
+			return Result{}, ErrSourceRefreshThrottled
 		}
+		cached = refreshed
+		if cached.Context.Status == "paused" {
+			return Result{}, ErrSourcePaused
+		}
+		verifyErr = s.verifyAgainstSource(cached, headers, rawBody, now)
 	}
 	if verifyErr != nil {
 		return Result{}, verifyErr

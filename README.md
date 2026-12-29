@@ -30,37 +30,49 @@ mise exec -- make test-rls
 
 ## Run locally
 
-Apply migrations as `bronze_migrator`, generate a local 32-byte encryption key and start the API server and worker as least-privilege `bronze_app`:
+Create a persistent local `.env` file (gitignored) once so the same AES-256-GCM master key is reused across restarts. Regenerating `BRONZE_ENCRYPTION_KEY` on restart makes previously encrypted source signing secrets unreadable.
 
 ```sh
-# 1. Apply application and River migrations
-export BRONZE_MIGRATOR_DATABASE_URL="postgres://bronze_migrator:bronze_migrator_dev@127.0.0.1:5432/bronze?sslmode=disable"
+# 1. Initialize .env once with a persistent local 32-byte encryption key
+cp .env.example .env
+sed -i.bak "s/^BRONZE_ENCRYPTION_KEY=$/BRONZE_ENCRYPTION_KEY=$(openssl rand -hex 32)/" .env && rm -f .env.bak
+set -a && source .env && set +a
+
+# 2. Apply application and River migrations as bronze_migrator
 ./bin/bronze migrate up
 
-# 2. Start the ingestion HTTP server (generate a local 32-byte key first)
-export BRONZE_DATABASE_URL="postgres://bronze_app:bronze_app_dev@127.0.0.1:5432/bronze?sslmode=disable"
-export BRONZE_ENCRYPTION_KEY="$(openssl rand -hex 32)"
-export BRONZE_ENCRYPTION_KEY_VERSION=1
+# 3. Start the ingestion HTTP server as least-privilege bronze_app
 ./bin/bronze serve --addr :8080
 
-# 3. Start a background River worker in another terminal
-export BRONZE_DATABASE_URL="postgres://bronze_app:bronze_app_dev@127.0.0.1:5432/bronze?sslmode=disable"
+# 4. Start a background River worker in another terminal
+set -a && source .env && set +a
 ./bin/bronze worker
 ```
 
-When rotating `BRONZE_ENCRYPTION_KEY`, bump `BRONZE_ENCRYPTION_KEY_VERSION` and keep earlier versions in `BRONZE_PREVIOUS_ENCRYPTION_KEYS="1:<previous-key>"` until all sources are re-encrypted.
+> **v0.1.0 scope notes:**
+> - **Source provisioning:** Administrative tenant/source CLI and HTTP endpoints land in v0.2.0. To test end-to-end ingestion against local Postgres in v0.1.0, run `mise exec -- make test-rls` (which provisions synthetic tenants and AES-256-GCM encrypted sources via `internal/crypto` + `internal/db/sqlcgen`).
+> - **Worker behavior:** `bronze worker` runs with `FetchOnlyKnownKinds` enabled and intentionally does **not** consume `ingest.normalize_raw_event` jobs yet; queued normalization jobs stay durably `available` in `river.river_job` until v0.2.0 wires canonical normalization.
+
+### Master-key rotation
+
+When rotating `BRONZE_ENCRYPTION_KEY`, bump `BRONZE_ENCRYPTION_KEY_VERSION` (for example, `1` → `2`) and keep earlier versions in `BRONZE_PREVIOUS_ENCRYPTION_KEYS="1:<previous-key>"` until all sources have been re-encrypted under the new active version.
+
+### Monthly `raw_events` partition maintenance
+
+`public.raw_events` is range-partitioned monthly by `created_at`. Every `bronze migrate up` automatically pre-creates partitions for the current UTC month plus 12 months ahead via `public.ensure_raw_events_partitions(12)`. In long-running deployments, run `bronze migrate up` on deploy or schedule `SELECT public.ensure_raw_events_partitions(12);` as `bronze_migrator` monthly.
+
+If rows ever spill into `public.raw_events_default` for a month that lacks a dedicated partition, move them into a staging table under a maintenance lock as `bronze_migrator`, call `SELECT public.ensure_raw_events_partition('<YYYY-MM-01>'::timestamptz);`, then re-insert them into `public.raw_events`.
 
 ### Container usage
 
-The container image defaults to `serve`. Override the command for migrations or workers:
+The container image defaults to `serve`. Reuse your persisted `.env` file rather than generating a new key on each run:
 
 ```sh
-docker run --rm -p 8080:8080 \
+docker run --rm -p 8080:8080 --env-file .env \
   -e BRONZE_DATABASE_URL="postgres://bronze_app:bronze_app_dev@host.docker.internal:5432/bronze?sslmode=disable" \
-  -e BRONZE_ENCRYPTION_KEY="$(openssl rand -hex 32)" \
   ghcr.io/living-metal/bronze:latest serve
 
-docker run --rm \
+docker run --rm --env-file .env \
   -e BRONZE_DATABASE_URL="postgres://bronze_app:bronze_app_dev@host.docker.internal:5432/bronze?sslmode=disable" \
   ghcr.io/living-metal/bronze:latest worker
 ```

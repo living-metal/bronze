@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/spf13/cobra"
@@ -39,7 +40,7 @@ func newMigrateCmd(rootOpts *rootOptions) *cobra.Command {
 			if cfg.MigratorDatabaseURL.IsEmpty() {
 				return errors.New("BRONZE_MIGRATOR_DATABASE_URL is required to run migrations as bronze_migrator")
 			}
-			migrationsFS, sourceLabel, err := resolveMigrationsFS(migrationsDir)
+			migrationsFS, sourceLabel, err := resolveMigrationsFS(migrationsDir, cmd.Flags().Changed("dir"))
 			if err != nil {
 				return err
 			}
@@ -90,7 +91,7 @@ func newMigrateCmd(rootOpts *rootOptions) *cobra.Command {
 			if cfg.MigratorDatabaseURL.IsEmpty() {
 				return errors.New("BRONZE_MIGRATOR_DATABASE_URL is required to roll back migrations as bronze_migrator")
 			}
-			migrationsFS, sourceLabel, err := resolveMigrationsFS(migrationsDir)
+			migrationsFS, sourceLabel, err := resolveMigrationsFS(migrationsDir, cmd.Flags().Changed("dir"))
 			if err != nil {
 				return err
 			}
@@ -129,22 +130,26 @@ func newMigrateCmd(rootOpts *rootOptions) *cobra.Command {
 	return migrateCmd
 }
 
-func resolveMigrationsFS(dir string) (fs.FS, string, error) {
-	if dir == "" {
+func resolveMigrationsFS(dir string, dirExplicit bool) (fs.FS, string, error) {
+	trimmed := strings.TrimSpace(dir)
+	if dirExplicit && trimmed == "" {
+		return nil, "", errors.New("--dir must not be empty")
+	}
+	if trimmed == "" {
 		return migrations.FS, "embedded", nil
 	}
-	if err := validateMigrationsDir(dir); err != nil {
+	if err := validateMigrationsDir(trimmed); err != nil {
 		return nil, "", err
 	}
-	dirFS := os.DirFS(dir)
+	dirFS := os.DirFS(trimmed)
 	hasSQL, err := db.HasSQLMigrations(dirFS)
 	if err != nil {
 		return nil, "", err
 	}
 	if !hasSQL {
-		return nil, "", fmt.Errorf("migrations directory %q: %w", dir, db.ErrNoSQLMigrations)
+		return nil, "", fmt.Errorf("migrations directory %q: %w", trimmed, db.ErrNoSQLMigrations)
 	}
-	return dirFS, dir, nil
+	return dirFS, trimmed, nil
 }
 
 func validateMigrationsDir(dir string) error {

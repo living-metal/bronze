@@ -96,14 +96,16 @@ RETURNING
   secret_rotated_at,
   updated_at;
 
+-- name: LockTenantForIngest :one
+SELECT COALESCE(public.lock_tenant_for_ingest(), '')::text AS tenant_status;
+
 -- name: CheckSourceForIngest :one
 SELECT
   s.status,
   s.key_version,
   s.secondary_key_version,
   s.replay_window_seconds,
-  s.updated_at,
-  t.status AS tenant_status
+  s.updated_at
 FROM public.sources s
-INNER JOIN public.tenants t ON t.id = s.tenant_id
-WHERE s.id = $1;
+WHERE s.id = $1
+FOR SHARE OF s;

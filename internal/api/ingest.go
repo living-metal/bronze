@@ -23,6 +23,7 @@ const (
 	defaultMaxConcurrentIngest       = 128
 	defaultIngestTimeout             = 5 * time.Second
 	pausedRetryAfterSeconds          = "60"
+	refreshThrottleRetryAfter        = "5"
 	backpressureRetryAfter           = "1"
 )
 
@@ -115,6 +116,9 @@ func writeIngestError(w http.ResponseWriter, logger *slog.Logger, err error) {
 	case errors.Is(err, ingest.ErrSourcePaused):
 		w.Header().Set("Retry-After", pausedRetryAfterSeconds)
 		writeProblem(w, logger, http.StatusServiceUnavailable, "Service Unavailable", "webhook source is temporarily paused")
+	case errors.Is(err, ingest.ErrSourceRefreshThrottled):
+		w.Header().Set("Retry-After", refreshThrottleRetryAfter)
+		writeProblem(w, logger, http.StatusServiceUnavailable, "Service Unavailable", "source secret verification temporarily throttled; retry shortly")
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, ingest.ErrStaleSourceRevision):
 		w.Header().Set("Retry-After", backpressureRetryAfter)
 		writeProblem(w, logger, http.StatusServiceUnavailable, "Service Unavailable", "webhook ingestion temporarily unavailable; retry shortly")

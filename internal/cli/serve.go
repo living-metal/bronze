@@ -94,13 +94,16 @@ func newServeCmd(rootOpts *rootOptions) *cobra.Command {
 						return fmt.Errorf("init encryption keyring: %w", krErr)
 					}
 
-					ingester, err = ingest.NewPostgresService(pool, riverClient, keyring, ingest.SourceCacheOptions{
+					ingesterSvc, svcErr := ingest.NewPostgresService(pool, riverClient, keyring, ingest.SourceCacheOptions{
 						TTL:             cfg.SourceCacheTTL,
 						RefreshCooldown: cfg.SourceRefreshCooldown,
 					})
-					if err != nil {
-						return fmt.Errorf("init ingestion service: %w", err)
+					if svcErr != nil {
+						return fmt.Errorf("init ingestion service: %w", svcErr)
 					}
+					stopPruner := ingesterSvc.StartCachePruner(ctx, 0)
+					defer stopPruner()
+					ingester = ingesterSvc
 				} else {
 					logger.Warn("BRONZE_ENCRYPTION_KEY is unset; POST /v1/ingest/{source_id} and /readyz will return 503 until configured")
 				}

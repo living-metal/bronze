@@ -35,6 +35,7 @@ const (
 	maxCustomTimestampHeaderBytes = 64
 	maxScrubbedHeaderValueBytes   = 1024
 	maxContentTypeBytes           = 256
+	maxJSONDepth                  = 64
 	defaultReplayWindow           = 5 * time.Minute
 
 	defaultCustomSignatureHeader = "X-Webhook-Signature"
@@ -319,10 +320,11 @@ type EventMetadata struct {
 	ProviderEventType string
 }
 
-// ExtractEventMetadata performs single-pass strict JSON object decoding, rejects
-// duplicate top-level keys, case-variant identity keys (e.g. "ID" or "TYPE") and
-// malformed Unicode escapes, then extracts external_event_id and provider_event_type
-// strictly from the authenticated JSON body.
+// ExtractEventMetadata performs single-pass strict JSON object decoding across
+// the entire payload (including nested objects and arrays), rejects duplicate keys
+// at every depth, case-variant top-level identity keys (e.g. "ID" or "TYPE"),
+// overlong event types and malformed Unicode escapes, then extracts external_event_id
+// and provider_event_type strictly from the authenticated JSON body.
 func ExtractEventMetadata(provider string, _ http.Header, rawBody, _ []byte) (EventMetadata, error) {
 	if provider != ProviderStripe && provider != ProviderCustomHMAC {
 		return EventMetadata{}, fmt.Errorf("%w: %q", ErrUnsupportedProvider, provider)
@@ -342,35 +344,9 @@ func ExtractEventMetadata(provider string, _ http.Header, rawBody, _ []byte) (Ev
 		return EventMetadata{}, fmt.Errorf("%w: %w", ErrInvalidPayload, err)
 	}
 
-	rawID, rawType, err := parseStrictTopLevelIdentity(trimmed)
+	meta, err := parseStrictEventPayload(provider, trimmed)
 	if err != nil {
 		return EventMetadata{}, fmt.Errorf("%w: %w", ErrInvalidPayload, err)
-	}
-
-	var meta EventMetadata
-	switch provider {
-	case ProviderStripe:
-		idStr, idErr := decodeStrictStringField(rawID)
-		if idErr != nil {
-			return EventMetadata{}, fmt.Errorf("%w: invalid Stripe event id", ErrInvalidPayload)
-		}
-		typeStr, typeErr := decodeStrictStringField(rawType)
-		if typeErr != nil {
-			return EventMetadata{}, fmt.Errorf("%w: invalid Stripe event type", ErrInvalidPayload)
-		}
-		meta.ExternalEventID = idStr
-		meta.ProviderEventType = typeStr
-	case ProviderCustomHMAC:
-		idStr, idErr := decodeFlexibleIDField(rawID)
-		if idErr != nil {
-			return EventMetadata{}, fmt.Errorf("%w: invalid event id", ErrInvalidPayload)
-		}
-		typeStr, typeErr := decodeStrictStringField(rawType)
-		if typeErr != nil {
-			return EventMetadata{}, fmt.Errorf("%w: invalid event type", ErrInvalidPayload)
-		}
-		meta.ExternalEventID = idStr
-		meta.ProviderEventType = typeStr
 	}
 
 	if meta.ExternalEventID == "" {
@@ -384,75 +360,197 @@ func ExtractEventMetadata(provider string, _ http.Header, rawBody, _ []byte) (Ev
 	}
 
 	if meta.ProviderEventType != "" {
+		if len(meta.ProviderEventType) > MaxExternalEventIDLength {
+			return EventMetadata{}, fmt.Errorf("%w: event type exceeds %d bytes", ErrInvalidPayload, MaxExternalEventIDLength)
+		}
 		if !isSafePostgresText(meta.ProviderEventType) {
 			return EventMetadata{}, fmt.Errorf("%w: event type contains invalid UTF-8 or control characters", ErrInvalidPayload)
 		}
-		meta.ProviderEventType = truncateUTF8(meta.ProviderEventType, MaxExternalEventIDLength)
 	}
 
 	return meta, nil
 }
 
-// parseStrictTopLevelIdentity validates the JSON object in a single decoder pass,
-// rejecting duplicate top-level keys, case-variant aliases of "id" or "type" and
-// trailing tokens after the closing brace.
-func parseStrictTopLevelIdentity(trimmed []byte) (rawID, rawType json.RawMessage, err error) {
+// parseStrictEventPayload streams the entire JSON document in a single decoder pass,
+// rejecting duplicate keys at both top-level and nested objects, rejecting case-variant
+// aliases of "id" or "type" at top-level, bounding nesting depth and rejecting trailing tokens.
+func parseStrictEventPayload(provider string, trimmed []byte) (EventMetadata, error) {
 	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.UseNumber()
+
 	tok, err := dec.Token()
 	if err != nil {
-		return nil, nil, errors.New("invalid JSON body")
+		return EventMetadata{}, errors.New("invalid JSON body")
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok || delim != '{' {
-		return nil, nil, errors.New("valid JSON object required")
+		return EventMetadata{}, errors.New("valid JSON object required")
 	}
 
+	var meta EventMetadata
 	seenKeys := make(map[string]struct{}, 8)
 	for dec.More() {
 		keyTok, keyErr := dec.Token()
 		if keyErr != nil {
-			return nil, nil, errors.New("invalid JSON object key")
+			return EventMetadata{}, errors.New("invalid JSON object key")
 		}
 		key, isStr := keyTok.(string)
 		if !isStr {
-			return nil, nil, errors.New("expected JSON string key")
+			return EventMetadata{}, errors.New("expected JSON string key")
 		}
 		if _, dup := seenKeys[key]; dup {
-			return nil, nil, fmt.Errorf("duplicate top-level JSON key %q", key)
+			return EventMetadata{}, fmt.Errorf("duplicate JSON key %q", key)
 		}
 		seenKeys[key] = struct{}{}
 
 		if strings.EqualFold(key, "id") && key != "id" {
-			return nil, nil, fmt.Errorf("ambiguous case-variant identity key %q", key)
+			return EventMetadata{}, fmt.Errorf("ambiguous case-variant identity key %q", key)
 		}
 		if strings.EqualFold(key, "type") && key != "type" {
-			return nil, nil, fmt.Errorf("ambiguous case-variant event type key %q", key)
+			return EventMetadata{}, fmt.Errorf("ambiguous case-variant event type key %q", key)
 		}
 
-		var val json.RawMessage
-		if decErr := dec.Decode(&val); decErr != nil {
-			return nil, nil, errors.New("invalid JSON value")
-		}
 		switch key {
 		case "id":
-			rawID = val
+			idTok, tokErr := dec.Token()
+			if tokErr != nil {
+				return EventMetadata{}, errors.New("invalid event id value")
+			}
+			idStr, idErr := decodeIdentityToken(provider, idTok)
+			if idErr != nil {
+				return EventMetadata{}, idErr
+			}
+			meta.ExternalEventID = idStr
 		case "type":
-			rawType = val
+			typeTok, tokErr := dec.Token()
+			if tokErr != nil {
+				return EventMetadata{}, errors.New("invalid event type value")
+			}
+			typeStr, typeErr := decodeStrictStringToken(typeTok)
+			if typeErr != nil {
+				return EventMetadata{}, fmt.Errorf("invalid event type: %w", typeErr)
+			}
+			meta.ProviderEventType = typeStr
+		default:
+			if valErr := validateStrictJSONValue(dec, 1); valErr != nil {
+				return EventMetadata{}, valErr
+			}
 		}
 	}
 
 	endTok, err := dec.Token()
 	if err != nil {
-		return nil, nil, errors.New("invalid JSON closing token")
+		return EventMetadata{}, errors.New("invalid JSON closing token")
 	}
 	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != '}' {
-		return nil, nil, errors.New("expected closing JSON brace")
+		return EventMetadata{}, errors.New("expected closing JSON brace")
 	}
 	if _, eofErr := dec.Token(); !errors.Is(eofErr, io.EOF) {
-		return nil, nil, errors.New("unexpected trailing JSON content")
+		return EventMetadata{}, errors.New("unexpected trailing JSON content")
 	}
 
-	return rawID, rawType, nil
+	return meta, nil
+}
+
+func validateStrictJSONValue(dec *json.Decoder, depth int) error {
+	if depth > maxJSONDepth {
+		return errors.New("JSON nesting depth exceeds maximum allowed")
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return errors.New("invalid JSON value")
+	}
+	delim, ok := tok.(json.Delim)
+	if !ok {
+		return nil
+	}
+	switch delim {
+	case '{':
+		seen := make(map[string]struct{}, 4)
+		for dec.More() {
+			keyTok, keyErr := dec.Token()
+			if keyErr != nil {
+				return errors.New("invalid nested JSON object key")
+			}
+			key, isStr := keyTok.(string)
+			if !isStr {
+				return errors.New("expected nested JSON string key")
+			}
+			if _, dup := seen[key]; dup {
+				return fmt.Errorf("duplicate nested JSON key %q", key)
+			}
+			seen[key] = struct{}{}
+			if valErr := validateStrictJSONValue(dec, depth+1); valErr != nil {
+				return valErr
+			}
+		}
+		endTok, endErr := dec.Token()
+		if endErr != nil {
+			return errors.New("unterminated nested JSON object")
+		}
+		if endDelim, isDelim := endTok.(json.Delim); !isDelim || endDelim != '}' {
+			return errors.New("expected closing brace for nested JSON object")
+		}
+		return nil
+	case '[':
+		for dec.More() {
+			if valErr := validateStrictJSONValue(dec, depth+1); valErr != nil {
+				return valErr
+			}
+		}
+		endTok, endErr := dec.Token()
+		if endErr != nil {
+			return errors.New("unterminated nested JSON array")
+		}
+		if endDelim, isDelim := endTok.(json.Delim); !isDelim || endDelim != ']' {
+			return errors.New("expected closing bracket for nested JSON array")
+		}
+		return nil
+	default:
+		return errors.New("unexpected JSON delimiter")
+	}
+}
+
+func decodeIdentityToken(provider string, tok any) (string, error) {
+	if provider == ProviderStripe {
+		s, err := decodeStrictStringToken(tok)
+		if err != nil {
+			return "", fmt.Errorf("invalid Stripe event id: %w", err)
+		}
+		return s, nil
+	}
+	if tok == nil {
+		return "", nil
+	}
+	switch v := tok.(type) {
+	case string:
+		if strings.TrimSpace(v) != v {
+			return "", errors.New("unexpected leading or trailing whitespace in event id")
+		}
+		return v, nil
+	case json.Number:
+		s := v.String()
+		if strings.ContainsAny(s, ".eE") {
+			return "", errors.New("non-integer numeric id is not allowed")
+		}
+		return s, nil
+	default:
+		return "", errors.New("expected JSON string or integer for event id")
+	}
+}
+
+func decodeStrictStringToken(tok any) (string, error) {
+	if tok == nil {
+		return "", nil
+	}
+	s, ok := tok.(string)
+	if !ok {
+		return "", errors.New("expected JSON string")
+	}
+	if strings.TrimSpace(s) != s {
+		return "", errors.New("unexpected leading or trailing whitespace")
+	}
+	return s, nil
 }
 
 // validateJSONUnicodeEscapes rejects malformed \uXXXX escapes and unpaired UTF-16
@@ -530,47 +628,6 @@ func parseHex4(b []byte) (uint16, bool) {
 		}
 	}
 	return out, true
-}
-
-func decodeStrictStringField(raw json.RawMessage) (string, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return "", nil
-	}
-	if trimmed[0] != '"' {
-		return "", errors.New("expected JSON string")
-	}
-	var s string
-	if err := json.Unmarshal(trimmed, &s); err != nil {
-		return "", err
-	}
-	if strings.TrimSpace(s) != s {
-		return "", errors.New("unexpected leading or trailing whitespace")
-	}
-	return s, nil
-}
-
-// decodeFlexibleIDField accepts JSON strings or exact integer json.Number tokens
-// (preserving >2^53 precision without float64 coercion) for custom_hmac sources.
-func decodeFlexibleIDField(raw json.RawMessage) (string, error) {
-	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-		return "", nil
-	}
-	if trimmed[0] == '"' {
-		return decodeStrictStringField(trimmed)
-	}
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	dec.UseNumber()
-	var num json.Number
-	if err := dec.Decode(&num); err != nil {
-		return "", errors.New("expected JSON string or integer")
-	}
-	s := num.String()
-	if strings.ContainsAny(s, ".eE") {
-		return "", errors.New("non-integer numeric id is not allowed")
-	}
-	return s, nil
 }
 
 func isSafePostgresText(s string) bool {

@@ -52,11 +52,8 @@ func setupIngestIntegrationPools(t *testing.T) (migratorPool, appPool *pgxpool.P
 	}
 	t.Cleanup(migratorPool.Close)
 
-	if migrateErr := db.MigrateUp(ctx, migratorPool, db.MigrateOptions{
-		MigrationsFS: migrations.FS,
-		RiverSchema:  db.DefaultRiverSchema,
-	}); migrateErr != nil {
-		t.Fatalf("MigrateUp() error = %v", migrateErr)
+	if roleErr := db.VerifyMigratorRole(ctx, migratorPool); roleErr != nil {
+		t.Fatalf("VerifyMigratorRole() error = %v", roleErr)
 	}
 
 	appPool, err = db.NewPool(ctx, db.PoolConfig{DatabaseURL: config.Secret(appURL), MaxConns: 12, MinConns: 2})
@@ -67,6 +64,16 @@ func setupIngestIntegrationPools(t *testing.T) (migratorPool, appPool *pgxpool.P
 
 	if roleErr := db.VerifyAppRole(ctx, appPool); roleErr != nil {
 		t.Fatalf("VerifyAppRole() error = %v", roleErr)
+	}
+	if dbErr := db.VerifyDisposableTestDB(ctx, migratorPool, appPool); dbErr != nil {
+		t.Fatalf("VerifyDisposableTestDB() error = %v", dbErr)
+	}
+
+	if migrateErr := db.MigrateUp(ctx, migratorPool, db.MigrateOptions{
+		MigrationsFS: migrations.FS,
+		RiverSchema:  db.DefaultRiverSchema,
+	}); migrateErr != nil {
+		t.Fatalf("MigrateUp() error = %v", migrateErr)
 	}
 
 	return migratorPool, appPool
@@ -408,7 +415,9 @@ func TestIngestIntegration_EndToEndAtomicTxAndRotation(t *testing.T) {
 	}
 
 	// 4. Zero-downtime dual-secret rotation across master-key versions (v2 primary, v1 secondary).
-	advanceNow(6 * time.Second)
+	// Notice respBadSig just triggered a refresh and started the 5s cooldown. Rotating immediately
+	// inside that cooldown MUST return retryable 503 Retry-After (never permanent 401), and succeed
+	// with 202 Accepted once the cooldown window elapses.
 	ct2, ver2 := sealWithKeyring(keyringV2, tenantID, sourceID, secretV2)
 	if txErr := db.WithTenantTx(ctx, appPool, tc, func(txCtx context.Context, tx pgx.Tx) error {
 		_, rotErr := sqlcgen.New(tx).RotateSourceSecrets(txCtx, sqlcgen.RotateSourceSecretsParams{
@@ -422,6 +431,13 @@ func TestIngestIntegration_EndToEndAtomicTxAndRotation(t *testing.T) {
 	}
 
 	bodyNew := []byte(`{"id":"evt_int_rot_new","type":"charge.succeeded"}`)
+	respThrottled := postWebhook(sourceID, ingest.ComputeStripeSignatureHeader(secretV2, getNow(), bodyNew), bodyNew)
+	defer func() { _ = respThrottled.Body.Close() }()
+	if respThrottled.StatusCode != http.StatusServiceUnavailable || respThrottled.Header.Get("Retry-After") == "" {
+		t.Fatalf("rotated webhook during refresh cooldown status=%d retry-after=%q, want retryable 503 with Retry-After", respThrottled.StatusCode, respThrottled.Header.Get("Retry-After"))
+	}
+
+	advanceNow(6 * time.Second)
 	respNew := postWebhook(sourceID, ingest.ComputeStripeSignatureHeader(secretV2, getNow(), bodyNew), bodyNew)
 	defer func() { _ = respNew.Body.Close() }()
 	if respNew.StatusCode != http.StatusAccepted {
@@ -654,5 +670,183 @@ func TestIngestIntegration_AtomicRollbackOnRiverError(t *testing.T) {
 	}
 	if jobCount != 1 {
 		t.Fatalf("river job count after retry = %d, want 1", jobCount)
+	}
+}
+
+func TestIngestIntegration_RevocationLockInterleaving(t *testing.T) {
+	migratorPool, appPool := setupIngestIntegrationPools(t)
+	ctx := t.Context()
+
+	riverClient, err := queue.NewInsertOnlyClient(appPool, queue.Config{Schema: db.DefaultRiverSchema})
+	if err != nil {
+		t.Fatalf("NewInsertOnlyClient() error = %v", err)
+	}
+
+	masterKey := make([]byte, crypto.KeySize)
+	for i := range masterKey {
+		masterKey[i] = byte(0x90 + i)
+	}
+	keyring, err := crypto.NewKeyring(1, map[int32][]byte{1: masterKey})
+	if err != nil {
+		t.Fatalf("NewKeyring() error = %v", err)
+	}
+	svc, err := ingest.NewPostgresService(appPool, riverClient, keyring, ingest.SourceCacheOptions{
+		TTL: 60 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("NewPostgresService() error = %v", err)
+	}
+
+	tenantID, err := db.NewID()
+	if err != nil {
+		t.Fatalf("NewID() error = %v", err)
+	}
+	sourceID, err := db.NewID()
+	if err != nil {
+		t.Fatalf("NewID() error = %v", err)
+	}
+	if _, createErr := sqlcgen.New(migratorPool).CreateTenant(ctx, sqlcgen.CreateTenantParams{
+		ID:     tenantID,
+		Name:   "Interleaving Tenant",
+		Slug:   "interleave-" + tenantID.String()[24:],
+		Status: "active",
+	}); createErr != nil {
+		t.Fatalf("CreateTenant() error = %v", createErr)
+	}
+
+	secret := []byte("synthetic_interleave_stripe_secret")
+	aad := crypto.SourceSecretAAD(tenantID, string(db.EnvLive), sourceID, 1)
+	ct, ver, err := keyring.Encrypt(secret, aad)
+	if err != nil {
+		t.Fatalf("Encrypt() error = %v", err)
+	}
+
+	tc := db.TenantContext{TenantID: tenantID, Environment: db.EnvLive}
+	if txErr := db.WithTenantTx(ctx, appPool, tc, func(txCtx context.Context, tx pgx.Tx) error {
+		_, srcErr := sqlcgen.New(tx).CreateSource(txCtx, sqlcgen.CreateSourceParams{
+			ID:                      sourceID,
+			TenantID:                tenantID,
+			Environment:             string(db.EnvLive),
+			Name:                    "Stripe Interleave",
+			Provider:                ingest.ProviderStripe,
+			Status:                  "active",
+			SigningSecretCiphertext: ct,
+			KeyVersion:              ver,
+			ReplayWindowSeconds:     300,
+			Config:                  []byte(`{}`),
+		})
+		return srcErr
+	}); txErr != nil {
+		t.Fatalf("CreateSource() error = %v", txErr)
+	}
+
+	sendEvent := func(evtID string) error {
+		body := []byte(`{"id":"` + evtID + `","type":"charge.succeeded"}`)
+		hdrs := http.Header{}
+		hdrs.Set("Content-Type", "application/json")
+		hdrs.Set("Stripe-Signature", ingest.ComputeStripeSignatureHeader(secret, time.Now().UTC(), body))
+		_, ingestErr := svc.Ingest(ctx, sourceID, hdrs, body)
+		return ingestErr
+	}
+
+	// Prime the cache with one accepted event.
+	if primeErr := sendEvent("evt_interleave_prime"); primeErr != nil {
+		t.Fatalf("prime Ingest() error = %v", primeErr)
+	}
+
+	// 1. Hold an uncommitted operator pause on public.sources; concurrent Ingest MUST block
+	// on FOR SHARE OF s until the operator commits, then observe paused status and reject.
+	txOp, err := appPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin operator pause tx: %v", err)
+	}
+	defer func() {
+		if rbErr := txOp.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+			t.Errorf("rollback operator pause tx: %v", rbErr)
+		}
+	}()
+	if _, setErr := txOp.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true), set_config('app.environment', $2, true)", tenantID.String(), string(db.EnvLive)); setErr != nil {
+		t.Fatalf("set operator tenant ctx: %v", setErr)
+	}
+	tag, err := txOp.Exec(ctx, "UPDATE public.sources SET status = 'paused' WHERE id = $1", sourceID)
+	if err != nil || tag.RowsAffected() != 1 {
+		t.Fatalf("operator pause update = (%d rows, %v), want 1", tag.RowsAffected(), err)
+	}
+
+	pauseResCh := make(chan error, 1)
+	go func() {
+		pauseResCh <- sendEvent("evt_interleave_paused")
+	}()
+
+	select {
+	case earlyErr := <-pauseResCh:
+		t.Fatalf("Ingest completed before uncommitted source pause resolved (err=%v); missing FOR SHARE lock", earlyErr)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	if commitErr := txOp.Commit(ctx); commitErr != nil {
+		t.Fatalf("commit operator pause tx: %v", commitErr)
+	}
+	if gotErr := <-pauseResCh; !errors.Is(gotErr, ingest.ErrSourcePaused) {
+		t.Fatalf("interleaved Ingest after source pause commit err = %v, want ErrSourcePaused", gotErr)
+	}
+
+	// Re-activate and re-cache sourceID, then interleave a concurrent tenant suspension.
+	if txErr := db.WithTenantTx(ctx, appPool, tc, func(txCtx context.Context, tx pgx.Tx) error {
+		_, reactErr := tx.Exec(txCtx, "UPDATE public.sources SET status = 'active' WHERE id = $1", sourceID)
+		return reactErr
+	}); txErr != nil {
+		t.Fatalf("re-activate source: %v", txErr)
+	}
+	if reprimeErr := sendEvent("evt_interleave_reprime"); reprimeErr != nil {
+		t.Fatalf("re-prime Ingest() error = %v", reprimeErr)
+	}
+
+	// 2. Hold an uncommitted tenant suspension via bronze_migrator; concurrent Ingest MUST block
+	// on FOR SHARE OF t via public.lock_tenant_for_ingest() until committed, then reject with ErrSourceNotFound.
+	txSusp, err := migratorPool.Begin(ctx)
+	if err != nil {
+		t.Fatalf("begin tenant suspend tx: %v", err)
+	}
+	defer func() {
+		if rbErr := txSusp.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) {
+			t.Errorf("rollback tenant suspend tx: %v", rbErr)
+		}
+	}()
+	suspTag, err := txSusp.Exec(ctx, "UPDATE public.tenants SET status = 'suspended' WHERE id = $1", tenantID)
+	if err != nil || suspTag.RowsAffected() != 1 {
+		t.Fatalf("suspend tenant update = (%d rows, %v), want 1", suspTag.RowsAffected(), err)
+	}
+
+	suspResCh := make(chan error, 1)
+	go func() {
+		suspResCh <- sendEvent("evt_interleave_suspended")
+	}()
+
+	select {
+	case earlyErr := <-suspResCh:
+		t.Fatalf("Ingest completed before uncommitted tenant suspension resolved (err=%v); missing FOR SHARE tenant lock", earlyErr)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	if commitErr := txSusp.Commit(ctx); commitErr != nil {
+		t.Fatalf("commit tenant suspend tx: %v", commitErr)
+	}
+	if gotErr := <-suspResCh; !errors.Is(gotErr, ingest.ErrSourceNotFound) {
+		t.Fatalf("interleaved Ingest after tenant suspension commit err = %v, want ErrSourceNotFound", gotErr)
+	}
+
+	// Confirm neither blocked event was persisted.
+	if txErr := db.WithTenantTx(ctx, appPool, tc, func(txCtx context.Context, tx pgx.Tx) error {
+		var count int
+		if qErr := tx.QueryRow(txCtx, "SELECT count(*) FROM public.raw_events WHERE source_id = $1 AND external_event_id IN ('evt_interleave_paused', 'evt_interleave_suspended')", sourceID).Scan(&count); qErr != nil {
+			return qErr
+		}
+		if count != 0 {
+			t.Fatalf("blocked interleaved events persisted count = %d, want 0", count)
+		}
+		return nil
+	}); txErr != nil {
+		t.Fatalf("verify blocked interleaved events: %v", txErr)
 	}
 }

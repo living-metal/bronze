@@ -199,7 +199,7 @@ func TestVerifyRolesAndRuntimeReadiness(t *testing.T) {
 		t.Fatal("VerifyMigratorRole(bronze_app) succeeded, want error")
 	}
 
-	readyQuerier := func(role string, super, bypass bool, flags [7]bool) RowQuerier {
+	readyQuerier := func(role string, super, bypass bool, flags [8]bool) RowQuerier {
 		return fnQuerier{row: fnRow{scanFn: func(dest ...any) error {
 			s, ok := dest[0].(*string)
 			if !ok {
@@ -227,7 +227,7 @@ func TestVerifyRolesAndRuntimeReadiness(t *testing.T) {
 		}}}
 	}
 
-	allOK := [7]bool{true, true, true, true, true, true, true}
+	allOK := [8]bool{true, true, true, true, true, true, true, true}
 	if err := VerifyRuntimeReadiness(ctx, readyQuerier("bronze_app", false, false, allOK), "river"); err != nil {
 		t.Fatalf("VerifyRuntimeReadiness(all ok) error = %v", err)
 	}
@@ -245,6 +245,38 @@ func TestVerifyRolesAndRuntimeReadiness(t *testing.T) {
 	errQuerier := fnQuerier{row: fnRow{scanFn: func(_ ...any) error { return errors.New("db down") }}}
 	if err := VerifyRuntimeReadiness(ctx, errQuerier, "river"); err == nil {
 		t.Fatal("VerifyRuntimeReadiness(query error) succeeded, want error")
+	}
+}
+
+func TestVerifyDisposableTestDB(t *testing.T) {
+	t.Parallel()
+
+	ctx := t.Context()
+	dbQuerier := func(name string) RowQuerier {
+		return fnQuerier{row: fnRow{scanFn: func(dest ...any) error {
+			s, ok := dest[0].(*string)
+			if !ok {
+				return errors.New("dest[0] is not *string")
+			}
+			*s = name
+			return nil
+		}}}
+	}
+
+	if err := VerifyDisposableTestDB(ctx, dbQuerier("bronze_test"), dbQuerier("bronze_test")); err != nil {
+		t.Fatalf("VerifyDisposableTestDB(bronze_test) error = %v", err)
+	}
+	if err := VerifyDisposableTestDB(ctx, dbQuerier("bronze_test"), dbQuerier("other_test")); err == nil {
+		t.Fatal("VerifyDisposableTestDB(mismatched DBs) succeeded, want error")
+	}
+	if err := VerifyDisposableTestDB(ctx, dbQuerier("bronze"), dbQuerier("bronze")); err == nil {
+		t.Fatal("VerifyDisposableTestDB(non-test DB) succeeded, want error")
+	}
+	if err := VerifyDisposableTestDBSingle(ctx, dbQuerier("bronze")); err == nil {
+		t.Fatal("VerifyDisposableTestDBSingle(non-test DB) succeeded, want error")
+	}
+	if err := VerifyDisposableTestDBSingle(ctx, dbQuerier("bronze_test")); err != nil {
+		t.Fatalf("VerifyDisposableTestDBSingle(bronze_test) error = %v", err)
 	}
 }
 

@@ -1,11 +1,20 @@
 -- +goose Up
--- Convert public.raw_events to monthly range partitioning by created_at while preserving
--- existing rows, composite PK (created_at, id), tenant FORCE ROW LEVEL SECURITY,
--- bronze_app least-privilege grants and append-only triggers across parent and child partitions.
+-- 1. Convert public.raw_events to monthly range partitioning by created_at while preserving
+--    100% of existing rows across all tenants under ACCESS EXCLUSIVE lock, verifying exact
+--    row counts before dropping the legacy table, and enforcing FORCE ROW LEVEL SECURITY
+--    and append-only triggers on the parent, default partition and every monthly partition.
+-- 2. Add public.ensure_raw_events_partitions(INTEGER) for ongoing advance partition creation.
+-- 3. Add public.lock_tenant_for_ingest() so bronze_app can take a transaction-scoped FOR SHARE
+--    lock on the active tenant row without holding UPDATE privilege on public.tenants.
+
+LOCK TABLE public.raw_events IN ACCESS EXCLUSIVE MODE;
 
 DROP TRIGGER IF EXISTS trg_raw_events_append_only ON public.raw_events;
 
 ALTER TABLE public.raw_events RENAME TO raw_events_legacy;
+-- Temporarily disable RLS on the exclusively locked legacy table inside this migration
+-- transaction so bronze_migrator (table owner) reads and copies all tenant rows without loss.
+ALTER TABLE public.raw_events_legacy DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.raw_events_legacy DROP CONSTRAINT IF EXISTS fk_raw_events_source;
 DROP INDEX IF EXISTS public.idx_raw_events_tenant_env_created;
 DROP INDEX IF EXISTS public.idx_raw_events_tenant_env_id;
@@ -43,6 +52,8 @@ CREATE TABLE public.raw_events_default
   PARTITION OF public.raw_events DEFAULT;
 
 REVOKE ALL ON TABLE public.raw_events_default FROM PUBLIC;
+ALTER TABLE public.raw_events_default ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.raw_events_default FORCE ROW LEVEL SECURITY;
 
 -- +goose StatementBegin
 CREATE OR REPLACE FUNCTION public.ensure_raw_events_partition(p_month TIMESTAMPTZ)
@@ -63,6 +74,8 @@ BEGIN
       v_end
     );
     EXECUTE format('REVOKE ALL ON TABLE public.%I FROM PUBLIC', v_name);
+    EXECUTE format('ALTER TABLE public.%I ENABLE ROW LEVEL SECURITY', v_name);
+    EXECUTE format('ALTER TABLE public.%I FORCE ROW LEVEL SECURITY', v_name);
     EXECUTE format(
       'CREATE TRIGGER trg_%I_append_only_stmt BEFORE UPDATE OR DELETE OR TRUNCATE ON public.%I FOR EACH STATEMENT EXECUTE FUNCTION public.prevent_append_only_mutation()',
       v_name,
@@ -77,9 +90,39 @@ $$;
 REVOKE ALL ON FUNCTION public.ensure_raw_events_partition(TIMESTAMPTZ) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION public.ensure_raw_events_partition(TIMESTAMPTZ) TO bronze_migrator;
 
--- Pre-create current and next UTC month partitions before copying existing rows.
-SELECT public.ensure_raw_events_partition(now());
-SELECT public.ensure_raw_events_partition(now() + interval '1 month');
+-- +goose StatementBegin
+CREATE OR REPLACE FUNCTION public.ensure_raw_events_partitions(p_months_ahead INTEGER DEFAULT 12)
+RETURNS INTEGER
+LANGUAGE plpgsql
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+DECLARE
+  v_i INTEGER;
+  v_count INTEGER := 0;
+BEGIN
+  IF p_months_ahead < 0 THEN
+    RAISE EXCEPTION 'p_months_ahead must be non-negative, got %', p_months_ahead;
+  END IF;
+  FOR v_i IN 0..p_months_ahead LOOP
+    PERFORM public.ensure_raw_events_partition(now() + make_interval(months => v_i));
+    v_count := v_count + 1;
+  END LOOP;
+  RETURN v_count;
+END;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION public.ensure_raw_events_partitions(INTEGER) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.ensure_raw_events_partitions(INTEGER) TO bronze_migrator;
+
+-- Pre-create partitions for every month present in existing receipts plus 12 months ahead.
+SELECT public.ensure_raw_events_partition(m)
+FROM (
+  SELECT DISTINCT (date_trunc('month', created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC') AS m
+  FROM public.raw_events_legacy
+) AS existing_months;
+
+SELECT public.ensure_raw_events_partitions(12);
 
 INSERT INTO public.raw_events (
   id,
@@ -111,6 +154,22 @@ SELECT
   content_type,
   request_id
 FROM public.raw_events_legacy;
+
+-- Verify exact row preservation across all tenants before dropping the legacy table.
+-- +goose StatementBegin
+DO $$
+DECLARE
+  v_src BIGINT;
+  v_dst BIGINT;
+BEGIN
+  SELECT count(*) INTO v_src FROM public.raw_events_legacy;
+  SELECT count(*) INTO v_dst FROM public.raw_events;
+  IF v_src <> v_dst THEN
+    RAISE EXCEPTION 'raw_events migration row count mismatch: legacy=% partitioned=%', v_src, v_dst;
+  END IF;
+END
+$$;
+-- +goose StatementEnd
 
 DROP TABLE public.raw_events_legacy;
 
@@ -152,8 +211,38 @@ CREATE POLICY raw_events_tenant_isolation ON public.raw_events
 REVOKE ALL ON TABLE public.raw_events FROM PUBLIC;
 GRANT SELECT, INSERT ON TABLE public.raw_events TO bronze_app;
 
+-- Narrow SECURITY DEFINER helper letting bronze_app acquire a transaction-scoped FOR SHARE
+-- lock on the active tenant row during webhook acceptance while keeping public.tenants
+-- strictly SELECT-only for bronze_app.
+-- +goose StatementBegin
+CREATE OR REPLACE FUNCTION public.lock_tenant_for_ingest()
+RETURNS TEXT
+LANGUAGE sql
+VOLATILE
+SECURITY DEFINER
+SET search_path = pg_catalog, public, pg_temp
+AS $$
+  SELECT t.status
+  FROM public.tenants t
+  WHERE t.id = NULLIF(current_setting('app.tenant_id', true), '')::uuid
+    AND NULLIF(current_setting('app.environment', true), '') IN ('sandbox', 'live')
+  FOR SHARE OF t;
+$$;
+-- +goose StatementEnd
+
+REVOKE ALL ON FUNCTION public.lock_tenant_for_ingest() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION public.lock_tenant_for_ingest() TO bronze_app, bronze_migrator;
+
 -- +goose Down
+LOCK TABLE public.raw_events IN ACCESS EXCLUSIVE MODE;
+
+DROP FUNCTION IF EXISTS public.lock_tenant_for_ingest();
+DROP FUNCTION IF EXISTS public.ensure_raw_events_partitions(INTEGER);
 DROP FUNCTION IF EXISTS public.ensure_raw_events_partition(TIMESTAMPTZ);
+
+-- Disable RLS on the exclusively locked parent inside this transaction so bronze_migrator
+-- reads and preserves 100% of rows across all tenants before dropping the partitioned table.
+ALTER TABLE public.raw_events DISABLE ROW LEVEL SECURITY;
 
 CREATE TABLE public.raw_events_unpartitioned (
   id UUID NOT NULL,
@@ -202,6 +291,21 @@ SELECT
   content_type,
   request_id
 FROM public.raw_events;
+
+-- +goose StatementBegin
+DO $$
+DECLARE
+  v_src BIGINT;
+  v_dst BIGINT;
+BEGIN
+  SELECT count(*) INTO v_src FROM public.raw_events;
+  SELECT count(*) INTO v_dst FROM public.raw_events_unpartitioned;
+  IF v_src <> v_dst THEN
+    RAISE EXCEPTION 'raw_events rollback row count mismatch: partitioned=% unpartitioned=%', v_src, v_dst;
+  END IF;
+END
+$$;
+-- +goose StatementEnd
 
 DROP TABLE public.raw_events CASCADE;
 

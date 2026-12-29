@@ -1,12 +1,13 @@
 package db_test
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"errors"
 	"fmt"
 	"os"
-	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -56,13 +57,6 @@ func setupIntegrationPools(t *testing.T) testPools {
 		t.Fatalf("VerifyMigratorRole() error = %v", roleErr)
 	}
 
-	if migrateErr := db.MigrateUp(ctx, migratorPool, db.MigrateOptions{
-		MigrationsFS: migrations.FS,
-		RiverSchema:  db.DefaultRiverSchema,
-	}); migrateErr != nil {
-		t.Fatalf("MigrateUp() error = %v", migrateErr)
-	}
-
 	appPool, err := db.NewPool(ctx, db.PoolConfig{
 		DatabaseURL: config.Secret(appURL),
 		MaxConns:    8,
@@ -73,9 +67,20 @@ func setupIntegrationPools(t *testing.T) testPools {
 	}
 	t.Cleanup(appPool.Close)
 
-	// Verify tests actually execute under non-superuser, NOBYPASSRLS bronze_app.
+	// Verify tests actually execute under non-superuser, NOBYPASSRLS bronze_app
+	// and that BOTH connections target the same disposable *_test database BEFORE migrating.
 	if roleErr := db.VerifyAppRole(ctx, appPool); roleErr != nil {
 		t.Fatalf("VerifyAppRole() error = %v", roleErr)
+	}
+	if dbErr := db.VerifyDisposableTestDB(ctx, migratorPool, appPool); dbErr != nil {
+		t.Fatalf("VerifyDisposableTestDB() error = %v", dbErr)
+	}
+
+	if migrateErr := db.MigrateUp(ctx, migratorPool, db.MigrateOptions{
+		MigrationsFS: migrations.FS,
+		RiverSchema:  db.DefaultRiverSchema,
+	}); migrateErr != nil {
+		t.Fatalf("MigrateUp() error = %v", migrateErr)
 	}
 
 	return testPools{
@@ -180,16 +185,8 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 	pools := setupIntegrationPools(t)
 	ctx := t.Context()
 
-	// Guard destructive rollback tests so they can never run accidentally against a non-test database.
-	var dbName string
-	if err := pools.migrator.QueryRow(ctx, "SELECT current_database()").Scan(&dbName); err != nil {
-		t.Fatalf("read current_database(): %v", err)
-	}
-	if !strings.HasSuffix(dbName, "_test") && os.Getenv("BRONZE_ALLOW_DESTRUCTIVE_MIGRATE_TEST") != "1" {
-		t.Fatalf("refusing destructive migration round-trip against non-test database %q; point BRONZE_TEST_* at a disposable *_test database (e.g. bronze_test)", dbName)
-	}
-
-	// Verify runtime readiness succeeds when migrated and fails for non-app roles.
+	// 1. Verify runtime readiness succeeds when migrated, fails for non-app roles,
+	// and fails when INSERT privilege is revoked even while SELECT remains granted.
 	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err != nil {
 		t.Fatalf("VerifyRuntimeReadiness(bronze_app) error = %v", err)
 	}
@@ -197,17 +194,159 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		t.Fatal("VerifyRuntimeReadiness(bronze_migrator) succeeded, want role error")
 	}
 
-	// Roll back migration 2 (raw_events partitioning) -> 1 safely without AllowDestructive.
+	if _, revokeErr := pools.migrator.Exec(ctx, "REVOKE INSERT ON TABLE public.raw_events FROM bronze_app"); revokeErr != nil {
+		t.Fatalf("REVOKE INSERT on raw_events: %v", revokeErr)
+	}
+	t.Cleanup(func() {
+		if _, restoreErr := pools.migrator.Exec(context.WithoutCancel(ctx), "GRANT SELECT, INSERT ON TABLE public.raw_events TO bronze_app"); restoreErr != nil {
+			t.Logf("cleanup restore INSERT on raw_events: %v", restoreErr)
+		}
+	})
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err == nil {
+		t.Fatal("VerifyRuntimeReadiness() succeeded with revoked INSERT privilege on public.raw_events, want error")
+	}
+	if _, grantErr := pools.migrator.Exec(ctx, "GRANT INSERT ON TABLE public.raw_events TO bronze_app"); grantErr != nil {
+		t.Fatalf("restore INSERT on raw_events: %v", grantErr)
+	}
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err != nil {
+		t.Fatalf("VerifyRuntimeReadiness() after restoring INSERT error = %v", err)
+	}
+
+	// 2. Concurrent rollbacks from migration 2 must serialize cleanly via advisory lock:
+	// exactly one rolls back 2->1 and the second refuses rolling back 1->0 without AllowDestructive.
+	var (
+		wg      sync.WaitGroup
+		errCh   = make(chan error, 2)
+		startCh = make(chan struct{})
+	)
+	wg.Add(2)
+	for range 2 {
+		go func() {
+			defer wg.Done()
+			<-startCh
+			errCh <- db.MigrateDown(ctx, pools.migrator, migrations.FS)
+		}()
+	}
+	close(startCh)
+	wg.Wait()
+	close(errCh)
+
+	var okCount, refusedCount int
+	for downErr := range errCh {
+		switch {
+		case downErr == nil:
+			okCount++
+		case errors.Is(downErr, db.ErrDestructiveRollbackRefused):
+			refusedCount++
+		default:
+			t.Fatalf("unexpected concurrent MigrateDown error: %v", downErr)
+		}
+	}
+	if okCount != 1 || refusedCount != 1 {
+		t.Fatalf("concurrent MigrateDown outcomes = (ok=%d, refused=%d), want (1, 1)", okCount, refusedCount)
+	}
+
+	// 3. Populated multi-tenant upgrade (1 -> 2) and downgrade (2 -> 1) MUST preserve 100% of receipts.
+	migTenantA := mustNewID(t)
+	migTenantB := mustNewID(t)
+	provisionTenant(ctx, t, pools.migrator, migTenantA, "mig-a-"+migTenantA.String()[24:])
+	provisionTenant(ctx, t, pools.migrator, migTenantB, "mig-b-"+migTenantB.String()[24:])
+	srcA, _, _ := seedTenantEnvResources(ctx, t, pools.app, migTenantA, db.EnvLive, "miga")
+	srcB, _, _ := seedTenantEnvResources(ctx, t, pools.app, migTenantB, db.EnvSandbox, "migb")
+
+	type seededReceipt struct {
+		tc      db.TenantContext
+		source  uuid.UUID
+		rawID   uuid.UUID
+		extID   string
+		ts      time.Time
+		payload []byte
+	}
+	receipts := []seededReceipt{
+		{
+			tc:      db.TenantContext{TenantID: migTenantA, Environment: db.EnvLive},
+			source:  srcA,
+			rawID:   mustNewID(t),
+			extID:   "evt_mig_preserve_a1",
+			ts:      time.Date(2026, time.January, 10, 8, 0, 0, 0, time.UTC),
+			payload: []byte(`{"id":"evt_mig_preserve_a1","amount_minor":2450,"currency":"USD"}`),
+		},
+		{
+			tc:      db.TenantContext{TenantID: migTenantB, Environment: db.EnvSandbox},
+			source:  srcB,
+			rawID:   mustNewID(t),
+			extID:   "evt_mig_preserve_b1",
+			ts:      time.Date(2026, time.February, 14, 16, 30, 0, 0, time.UTC),
+			payload: []byte(`{"id":"evt_mig_preserve_b1","amount_minor":500,"currency":"USD"}`),
+		},
+	}
+	for _, r := range receipts {
+		if txErr := db.WithTenantTx(ctx, pools.app, r.tc, func(txCtx context.Context, tx pgx.Tx) error {
+			q := sqlcgen.New(tx)
+			if _, err := q.InsertRawEventDedup(txCtx, sqlcgen.InsertRawEventDedupParams{
+				TenantID:        r.tc.TenantID,
+				Environment:     string(r.tc.Environment),
+				SourceID:        r.source,
+				ExternalEventID: r.extID,
+				RawEventID:      r.rawID,
+			}); err != nil {
+				return err
+			}
+			_, err := q.InsertRawEvent(txCtx, sqlcgen.InsertRawEventParams{
+				ID:                r.rawID,
+				CreatedAt:         r.ts,
+				TenantID:          r.tc.TenantID,
+				Environment:       string(r.tc.Environment),
+				SourceID:          r.source,
+				ExternalEventID:   r.extID,
+				Provider:          "stripe",
+				ProviderEventType: "charge.succeeded",
+				Headers:           []byte(`{}`),
+				Payload:           r.payload,
+				PayloadSha256:     syntheticSHA256(string(r.payload)),
+				ContentType:       "application/json",
+				RequestID:         "01950000-0000-7000-8000-000000000001",
+			})
+			return err
+		}); txErr != nil {
+			t.Fatalf("seed pre-migration receipt %s failed: %v", r.extID, txErr)
+		}
+	}
+
+	assertReceiptsPreserved := func(stage string) {
+		t.Helper()
+		for _, r := range receipts {
+			if txErr := db.WithTenantTx(ctx, pools.app, r.tc, func(txCtx context.Context, tx pgx.Tx) error {
+				got, err := sqlcgen.New(tx).GetRawEventByID(txCtx, r.rawID)
+				if err != nil {
+					return fmt.Errorf("%s: missing receipt %s: %w", stage, r.extID, err)
+				}
+				if !bytes.Equal(got.Payload, r.payload) {
+					return fmt.Errorf("%s: receipt %s payload mismatch", stage, r.extID)
+				}
+				return nil
+			}); txErr != nil {
+				t.Fatal(txErr)
+			}
+		}
+	}
+
+	// Upgrade populated schema 1 -> 2 and verify all multi-tenant receipts survive into monthly partitions.
+	if err := db.MigrateUp(ctx, pools.migrator, db.MigrateOptions{
+		MigrationsFS: migrations.FS,
+		RiverSchema:  db.DefaultRiverSchema,
+	}); err != nil {
+		t.Fatalf("MigrateUp(populated 1->2) error = %v", err)
+	}
+	assertReceiptsPreserved("after populated upgrade 1->2")
+
+	// Downgrade populated schema 2 -> 1 and verify all multi-tenant receipts survive unpartitioned.
 	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
-		t.Fatalf("MigrateDown(2->1) error = %v", err)
+		t.Fatalf("MigrateDown(populated 2->1) error = %v", err)
 	}
+	assertReceiptsPreserved("after populated downgrade 2->1")
 
-	// Rolling back migration 1 (drops all application tables) must be refused without AllowDestructive.
-	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); !errors.Is(err, db.ErrDestructiveRollbackRefused) {
-		t.Fatalf("MigrateDown(1->0 without AllowDestructive) err = %v, want ErrDestructiveRollbackRefused", err)
-	}
-
-	// Explicitly opt in to destructive rollback of migration 1, verify readiness fails closed, then MigrateUp.
+	// 4. Explicitly opt in to destructive rollback of migration 1, verify readiness fails closed, then MigrateUp.
 	if err := db.MigrateDownWithOptions(ctx, pools.migrator, migrations.FS, db.MigrateDownOptions{AllowDestructive: true}); err != nil {
 		t.Fatalf("MigrateDownWithOptions(1->0 AllowDestructive) error = %v", err)
 	}
@@ -224,7 +363,7 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		t.Fatalf("VerifyRuntimeReadiness() after re-migrate error = %v", err)
 	}
 
-	tables := []string{"tenants", "api_keys", "sources", "raw_event_dedup", "raw_events"}
+	tables := []string{"tenants", "api_keys", "sources", "raw_event_dedup", "raw_events", "raw_events_default"}
 	for _, table := range tables {
 		var rlsEnabled, rlsForced bool
 		if err := pools.migrator.QueryRow(ctx, `
@@ -240,7 +379,8 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		}
 	}
 
-	// Verify public.raw_events is range-partitioned with monthly and default partitions.
+	// Verify public.raw_events is range-partitioned with >= 14 partitions (default + current + 12 months ahead)
+	// and that EVERY child partition has ENABLE + FORCE ROW LEVEL SECURITY enabled.
 	var relKind string
 	if err := pools.migrator.QueryRow(ctx, `
 		SELECT c.relkind::text
@@ -254,18 +394,24 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		t.Fatalf("raw_events relkind = %q, want 'p' (partitioned table)", relKind)
 	}
 
-	var childCount int
+	var childCount, unforcedChildCount int
 	if err := pools.migrator.QueryRow(ctx, `
-		SELECT count(*)
+		SELECT
+		  count(*),
+		  count(*) FILTER (WHERE NOT (c.relrowsecurity AND c.relforcerowsecurity))
 		FROM pg_inherits i
 		INNER JOIN pg_class p ON p.oid = i.inhparent
+		INNER JOIN pg_class c ON c.oid = i.inhrelid
 		INNER JOIN pg_namespace n ON n.oid = p.relnamespace
 		WHERE n.nspname = 'public' AND p.relname = 'raw_events'
-	`).Scan(&childCount); err != nil {
-		t.Fatalf("count raw_events partitions: %v", err)
+	`).Scan(&childCount, &unforcedChildCount); err != nil {
+		t.Fatalf("inspect raw_events child partitions: %v", err)
 	}
-	if childCount < 3 {
-		t.Fatalf("raw_events child partition count = %d, want >= 3 (default + current + next month)", childCount)
+	if childCount < 14 {
+		t.Fatalf("raw_events child partition count = %d, want >= 14 (default + current + 12 future months)", childCount)
+	}
+	if unforcedChildCount != 0 {
+		t.Fatalf("raw_events child partitions missing FORCE ROW LEVEL SECURITY = %d, want 0", unforcedChildCount)
 	}
 
 	// Verify River schema tables are isolated from tenant RLS.

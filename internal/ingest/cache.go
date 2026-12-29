@@ -260,6 +260,37 @@ func (c *SourceCache) PruneExpired() int {
 	return c.evictExpiredLocked(now)
 }
 
+// StartBackgroundPruner starts a lightweight background ticker that periodically
+// evicts and zeroes expired cached secrets even when the server is idle.
+// Call the returned stop function (or cancel ctx) to terminate the goroutine cleanly.
+func (c *SourceCache) StartBackgroundPruner(ctx context.Context, interval time.Duration) func() {
+	if interval <= 0 {
+		interval = min(max(c.ttl/2, 5*time.Second), 30*time.Second)
+	}
+	pruneCtx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-pruneCtx.Done():
+				return
+			case <-ticker.C:
+				c.PruneExpired()
+			}
+		}
+	}()
+	var stopOnce sync.Once
+	return func() {
+		stopOnce.Do(func() {
+			cancel()
+			<-done
+		})
+	}
+}
+
 func (c *SourceCache) evictExpiredLocked(now time.Time) int {
 	removed := 0
 	for id, entry := range c.entries {
@@ -359,10 +390,10 @@ func (c *SourceCache) loadAndCache(ctx context.Context, sourceID uuid.UUID, mark
 	c.evictExpiredLocked(now)
 
 	if prev, exists := c.entries[sourceID]; exists && prev.gen > fetchGen {
-		newer := prev.source
+		snapshot := cloneCachedSource(prev.source)
 		wipeCachedSource(&cached)
 		c.mu.Unlock()
-		return newer, nil
+		return snapshot, nil
 	}
 
 	lastRefresh := time.Time{}
@@ -380,9 +411,12 @@ func (c *SourceCache) loadAndCache(ctx context.Context, sourceID uuid.UUID, mark
 		gen:         fetchGen,
 	}
 	c.enforceCapacityLocked(sourceID)
+	// Clone while holding c.mu so concurrent eviction/replacement wiping
+	// c.entries[sourceID].source can never mutate slices returned to singleflight waiters.
+	snapshot := cloneCachedSource(cached)
 	c.mu.Unlock()
 
-	return cached, nil
+	return snapshot, nil
 }
 
 func decryptAndPrepareSource(sc db.SourceContext, keyring *crypto.Keyring, gen uint64) (CachedSource, error) {

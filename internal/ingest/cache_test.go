@@ -288,3 +288,203 @@ func TestSourceCacheEvictionCapacityAndMultiKeyVersionConfig(t *testing.T) {
 		t.Fatalf("remaining entries after prune = %d, want 0", remaining)
 	}
 }
+
+func TestSourceCacheConcurrentEvictionAndRefreshRace(t *testing.T) {
+	t.Parallel()
+
+	masterKey := make([]byte, crypto.KeySize)
+	for i := range masterKey {
+		masterKey[i] = byte(0x55 + i)
+	}
+	kr, err := crypto.NewKeyring(1, map[int32][]byte{1: masterKey})
+	if err != nil {
+		t.Fatalf("NewKeyring() error = %v", err)
+	}
+
+	tenantID := uuid.Must(uuid.NewV7())
+	srcA := uuid.Must(uuid.NewV7())
+	srcB := uuid.Must(uuid.NewV7())
+	secretA := []byte("synthetic_concurrent_secret_alpha")
+	secretB := []byte("synthetic_concurrent_secret_bravo")
+	secondaryA := []byte("synthetic_concurrent_secondary_alpha")
+
+	seal := func(srcID uuid.UUID, plain []byte) []byte {
+		aad := crypto.SourceSecretAAD(tenantID, string(db.EnvLive), srcID, 1)
+		ct, _, encErr := kr.Encrypt(plain, aad)
+		if encErr != nil {
+			t.Fatalf("Encrypt() error = %v", encErr)
+		}
+		return ct
+	}
+	ctA := seal(srcA, secretA)
+	ctSecA := seal(srcA, secondaryA)
+	ctB := seal(srcB, secretB)
+	secVer := int32(1)
+
+	resolver := func(_ context.Context, id uuid.UUID) (db.SourceContext, error) {
+		if id == srcA {
+			return db.SourceContext{
+				SourceID:                  srcA,
+				TenantID:                  tenantID,
+				Environment:               db.EnvLive,
+				Provider:                  ProviderStripe,
+				Status:                    "active",
+				SigningSecretCiphertext:   ctA,
+				KeyVersion:                1,
+				SecondarySecretCiphertext: ctSecA,
+				SecondaryKeyVersion:       &secVer,
+				ReplayWindowSeconds:       300,
+				Config:                    []byte(`{}`),
+			}, nil
+		}
+		return db.SourceContext{
+			SourceID:                srcB,
+			TenantID:                tenantID,
+			Environment:             db.EnvLive,
+			Provider:                ProviderStripe,
+			Status:                  "active",
+			SigningSecretCiphertext: ctB,
+			KeyVersion:              1,
+			ReplayWindowSeconds:     300,
+			Config:                  []byte(`{}`),
+		}, nil
+	}
+
+	// MaxEntries: 1 forces continuous eviction and secret wiping between srcA and srcB.
+	cache, err := NewSourceCache(resolver, kr, SourceCacheOptions{
+		TTL:             30 * time.Second,
+		RefreshCooldown: time.Millisecond,
+		MaxEntries:      1,
+	})
+	if err != nil {
+		t.Fatalf("NewSourceCache() error = %v", err)
+	}
+
+	const workers = 16
+	const iterations = 40
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for w := range workers {
+		go func(workerID int) {
+			defer wg.Done()
+			for i := range iterations {
+				target := srcA
+				wantPrimary := secretA
+				if (workerID+i)%2 == 1 {
+					target = srcB
+					wantPrimary = secretB
+				}
+
+				got, _, getErr := cache.Get(t.Context(), target)
+				if getErr != nil {
+					errCh <- getErr
+					return
+				}
+				if !bytes.Equal(got.PrimarySecret, wantPrimary) {
+					errCh <- fmt.Errorf("Get(%s) returned corrupted/zeroed primary secret: %x", target, got.PrimarySecret)
+					return
+				}
+				if target == srcA && !bytes.Equal(got.SecondarySecret, secondaryA) {
+					errCh <- fmt.Errorf("Get(%s) returned corrupted/zeroed secondary secret: %x", target, got.SecondarySecret)
+					return
+				}
+
+				if i%3 == 0 {
+					refreshed, forceErr := cache.ForceRefresh(t.Context(), target, got.Generation)
+					if forceErr != nil {
+						errCh <- forceErr
+						return
+					}
+					if !bytes.Equal(refreshed.PrimarySecret, wantPrimary) {
+						errCh <- fmt.Errorf("ForceRefresh(%s) returned corrupted/zeroed secret", target)
+						return
+					}
+				}
+				if i%5 == 0 {
+					cache.Evict(target, 0)
+				}
+			}
+		}(w)
+	}
+	wg.Wait()
+	close(errCh)
+	for raceErr := range errCh {
+		t.Fatalf("concurrent cache race failure: %v", raceErr)
+	}
+}
+
+func TestSourceCacheBackgroundPruner(t *testing.T) {
+	t.Parallel()
+
+	masterKey := make([]byte, crypto.KeySize)
+	for i := range masterKey {
+		masterKey[i] = byte(0x77 + i)
+	}
+	kr, err := crypto.NewKeyring(1, map[int32][]byte{1: masterKey})
+	if err != nil {
+		t.Fatalf("NewKeyring() error = %v", err)
+	}
+
+	tenantID := uuid.Must(uuid.NewV7())
+	srcID := uuid.Must(uuid.NewV7())
+	aad := crypto.SourceSecretAAD(tenantID, string(db.EnvLive), srcID, 1)
+	ct, _, err := kr.Encrypt([]byte("idle_pruned_secret"), aad)
+	if err != nil {
+		t.Fatalf("Encrypt() error = %v", err)
+	}
+
+	var (
+		mu  sync.Mutex
+		now = time.Unix(1700005000, 0)
+	)
+	cache, err := NewSourceCache(func(_ context.Context, id uuid.UUID) (db.SourceContext, error) {
+		return db.SourceContext{
+			SourceID:                id,
+			TenantID:                tenantID,
+			Environment:             db.EnvLive,
+			Provider:                ProviderStripe,
+			Status:                  "active",
+			SigningSecretCiphertext: ct,
+			KeyVersion:              1,
+			ReplayWindowSeconds:     300,
+			Config:                  []byte(`{}`),
+		}, nil
+	}, kr, SourceCacheOptions{
+		TTL: 10 * time.Second,
+		Now: func() time.Time {
+			mu.Lock()
+			defer mu.Unlock()
+			return now
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewSourceCache() error = %v", err)
+	}
+
+	if _, _, err := cache.Get(t.Context(), srcID); err != nil {
+		t.Fatalf("Get() error = %v", err)
+	}
+
+	stop := cache.StartBackgroundPruner(t.Context(), 10*time.Millisecond)
+	defer stop()
+
+	mu.Lock()
+	now = now.Add(20 * time.Second)
+	mu.Unlock()
+
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		cache.mu.RLock()
+		count := len(cache.entries)
+		cache.mu.RUnlock()
+		if count == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("background pruner failed to evict idle expired entry (remaining=%d)", count)
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	stop()
+}
