@@ -521,7 +521,12 @@ func TestZeroDropIntegration_DirectListenNotifyAndProductionWorkerSafety(t *test
 	}
 
 	// 1. Verify production default worker (NewDefaultWorkersWithLogger + FetchOnlyKnownKinds)
-	// does NOT silently consume or complete ingest.normalize_raw_event jobs!
+	// does NOT silently consume or complete ingest.normalize_raw_event jobs inserted by API nodes!
+	insertClient, err := queue.NewInsertOnlyClient(appPool, queue.Config{Schema: db.DefaultRiverSchema})
+	if err != nil {
+		t.Fatalf("NewInsertOnlyClient() error = %v", err)
+	}
+
 	prodWorkers := queue.NewDefaultWorkersWithLogger(logger)
 	prodClient, err := queue.NewWorkerClient(appPool, prodWorkers, queue.Config{
 		Schema:                 db.DefaultRiverSchema,
@@ -539,6 +544,23 @@ func TestZeroDropIntegration_DirectListenNotifyAndProductionWorkerSafety(t *test
 	if startErr := prodClient.Start(ctx); startErr != nil {
 		t.Fatalf("prodClient.Start() error = %v", startErr)
 	}
+	var (
+		prodStopOnce sync.Once
+		prodStopErr  error
+	)
+	stopProdClient := func() error {
+		prodStopOnce.Do(func() {
+			stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			prodStopErr = prodClient.Stop(stopCtx)
+		})
+		return prodStopErr
+	}
+	t.Cleanup(func() {
+		if cleanupErr := stopProdClient(); cleanupErr != nil {
+			t.Logf("cleanup prodClient.Stop(): %v", cleanupErr)
+		}
+	})
 
 	rawID, err := db.NewID()
 	if err != nil {
@@ -556,7 +578,7 @@ func TestZeroDropIntegration_DirectListenNotifyAndProductionWorkerSafety(t *test
 		}
 	}()
 
-	if _, insErr := prodClient.InsertTx(ctx, tx, queue.NormalizeRawEventArgs{
+	if _, insErr := insertClient.InsertTx(ctx, tx, queue.NormalizeRawEventArgs{
 		TenantID:          uuid.Must(uuid.NewV7()),
 		Environment:       string(db.EnvSandbox),
 		SourceID:          uuid.Must(uuid.NewV7()),
@@ -565,7 +587,7 @@ func TestZeroDropIntegration_DirectListenNotifyAndProductionWorkerSafety(t *test
 		Provider:          ingest.ProviderStripe,
 		RequestID:         reqID,
 	}, nil); insErr != nil {
-		t.Fatalf("prodClient.InsertTx() error = %v", insErr)
+		t.Fatalf("insertClient.InsertTx() error = %v", insErr)
 	}
 	if commitErr := tx.Commit(ctx); commitErr != nil {
 		t.Fatalf("tx.Commit() error = %v", commitErr)
@@ -585,9 +607,7 @@ func TestZeroDropIntegration_DirectListenNotifyAndProductionWorkerSafety(t *test
 		t.Fatalf("default production worker changed normalize job state to %q, want 'available' (unconsumed)", stateUnderProd)
 	}
 
-	prodStopCtx, prodStopCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-	defer prodStopCancel()
-	if stopErr := prodClient.Stop(prodStopCtx); stopErr != nil {
+	if stopErr := stopProdClient(); stopErr != nil {
 		t.Fatalf("prodClient.Stop() error = %v", stopErr)
 	}
 
