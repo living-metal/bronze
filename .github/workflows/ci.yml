@@ -97,6 +97,33 @@ jobs:
       - name: Run govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
 
+  sqlc:
+    name: sqlc Schema Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Install sqlc (verified SHA-256)
+        env:
+          SQLC_VERSION: "1.32.0"
+          SQLC_SHA256: "5e7d5d0b13627b92b57f742a7ffeec3bcbf55ffbd99d7df3b70db4a38546fd91"
+        run: |
+          set -euo pipefail
+          mkdir -p "${RUNNER_TEMP}/bin"
+          curl -sSfL -o "${RUNNER_TEMP}/sqlc.tar.gz" \
+            "https://github.com/sqlc-dev/sqlc/releases/download/v${SQLC_VERSION}/sqlc_${SQLC_VERSION}_linux_amd64.tar.gz"
+          echo "${SQLC_SHA256}  ${RUNNER_TEMP}/sqlc.tar.gz" | sha256sum -c -
+          tar -xz -C "${RUNNER_TEMP}/bin" -f "${RUNNER_TEMP}/sqlc.tar.gz" sqlc
+          echo "${RUNNER_TEMP}/bin" >> "${GITHUB_PATH}"
+          "${RUNNER_TEMP}/bin/sqlc" version
+
+      - name: Check sqlc generated code for drift
+        run: make sqlc-check
+
   postgres-rls:
     name: Postgres RLS & Role Isolation
     runs-on: ubuntu-latest
