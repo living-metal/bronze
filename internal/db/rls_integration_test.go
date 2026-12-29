@@ -13,18 +13,13 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/riverqueue/river"
-	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 
 	"github.com/living-metal/bronze/db/migrations"
 	"github.com/living-metal/bronze/internal/config"
 	"github.com/living-metal/bronze/internal/db"
 	"github.com/living-metal/bronze/internal/db/sqlcgen"
+	"github.com/living-metal/bronze/internal/queue"
 )
-
-type testRiverJobArgs struct{}
-
-func (testRiverJobArgs) Kind() string { return "bronze_test_noop" }
 
 type testPools struct {
 	migrator *pgxpool.Pool
@@ -496,11 +491,9 @@ func TestRLSIntegration_AppendOnlyDedupAndRiverTx(t *testing.T) {
 	sourceID, _, _ := seedTenantEnvResources(ctx, t, pools.app, tenantID, db.EnvLive, "dddd")
 	tc := db.TenantContext{TenantID: tenantID, Environment: db.EnvLive}
 
-	riverClient, err := river.NewClient(riverpgxv5.New(pools.app), &river.Config{
-		Schema: db.DefaultRiverSchema,
-	})
+	riverClient, err := queue.NewInsertOnlyClient(pools.app, queue.Config{Schema: db.DefaultRiverSchema})
 	if err != nil {
-		t.Fatalf("river.NewClient() error = %v", err)
+		t.Fatalf("NewInsertOnlyClient() error = %v", err)
 	}
 
 	rawID := mustNewID(t)
@@ -538,7 +531,7 @@ func TestRLSIntegration_AppendOnlyDedupAndRiverTx(t *testing.T) {
 			return fmt.Errorf("raw_event insert: %w", rawErr)
 		}
 
-		if _, jobErr := riverClient.InsertTx(txCtx, tx, testRiverJobArgs{}, nil); jobErr != nil {
+		if _, jobErr := riverClient.InsertTx(txCtx, tx, queue.NoopJobArgs{}, nil); jobErr != nil {
 			return fmt.Errorf("river InsertTx: %w", jobErr)
 		}
 		return nil
@@ -582,7 +575,7 @@ func TestRLSIntegration_AppendOnlyDedupAndRiverTx(t *testing.T) {
 		}); rawErr != nil {
 			return rawErr
 		}
-		if _, jobErr := riverClient.InsertTx(txCtx, tx, testRiverJobArgs{}, nil); jobErr != nil {
+		if _, jobErr := riverClient.InsertTx(txCtx, tx, queue.NoopJobArgs{}, nil); jobErr != nil {
 			return jobErr
 		}
 		return rollbackSentinel
