@@ -49,22 +49,50 @@ WHERE tenant_id = $1
   AND entry_type NOT IN ('refund', 'dispute', 'fee')
   AND status IN ('authorized', 'failed')`
 
+// DeliveryPlanner plans durable outbound deliveries for a newly persisted canonical event
+// inside the same PostgreSQL transaction as canonical_events and transactions.
+// entries holds every ledger entry the event normalized to. An entry whose movement another
+// event already recorded was not persisted, so its ID and CanonicalEventID are uuid.Nil.
+type DeliveryPlanner interface {
+	PlanDeliveries(
+		ctx context.Context,
+		tx pgx.Tx,
+		tenantCtx db.TenantContext,
+		event domain.CanonicalEvent,
+		entries []domain.LedgerEntry,
+	) error
+}
+
 // Normalizer executes single-transaction raw_event -> canonical_events -> ledger_entries ->
-// transactions projection inside db.WithTenantTx.
+// transactions projection -> optional delivery planning inside db.WithTenantTx.
 type Normalizer struct {
 	pool     *pgxpool.Pool
 	registry *adapter.Registry
+	planner  DeliveryPlanner
+}
+
+// NormalizerOption configures optional behavior on Normalizer.
+type NormalizerOption func(*Normalizer)
+
+// WithDeliveryPlanner attaches a transactional DeliveryPlanner invoked inside
+// NormalizeRawEvent's PostgreSQL transaction right after canonical persistence.
+func WithDeliveryPlanner(planner DeliveryPlanner) NormalizerOption {
+	return func(n *Normalizer) { n.planner = planner }
 }
 
 // NewNormalizer constructs a transactional Normalizer.
-func NewNormalizer(pool *pgxpool.Pool, registry *adapter.Registry) (*Normalizer, error) {
+func NewNormalizer(pool *pgxpool.Pool, registry *adapter.Registry, opts ...NormalizerOption) (*Normalizer, error) {
 	if pool == nil {
 		return nil, errors.New("postgres pool must not be nil")
 	}
 	if registry == nil {
 		return nil, errors.New("adapter registry must not be nil")
 	}
-	return &Normalizer{pool: pool, registry: registry}, nil
+	n := &Normalizer{pool: pool, registry: registry}
+	for _, opt := range opts {
+		opt(n)
+	}
+	return n, nil
 }
 
 // NormalizeRawEvent normalizes a persisted raw_events row atomically under tenant RLS.
@@ -201,12 +229,28 @@ func (n *Normalizer) NormalizeRawEvent(ctx context.Context, args queue.Normalize
 				return fmt.Errorf("insert ledger_entries[%d]: %w", i, leErr)
 			}
 			insertedEntries = append(insertedEntries, entry)
+			normRes.LedgerEntries[i] = entry // the planner needs the persisted IDs
 		}
 
-		if len(insertedEntries) == 0 {
+		if len(insertedEntries) > 0 {
+			if projErr := projectTransactions(txCtx, tx, tenantCtx, rawRow.SourceID, provider, canonicalEventID, insertedEntries); projErr != nil {
+				return projErr
+			}
+		}
+
+		if n.planner == nil {
 			return nil
 		}
-		return projectTransactions(txCtx, tx, tenantCtx, rawRow.SourceID, provider, canonicalEventID, insertedEntries)
+		persistedEvent := normRes.Event
+		persistedEvent.ID = canonicalEventID
+		persistedEvent.RawEventCreatedAt = persistedEvent.RawEventCreatedAt.UTC()
+		persistedEvent.OccurredAt = persistedEvent.OccurredAt.UTC()
+		persistedEvent.Metadata = eventMeta
+		// Events without ledger entries are planned too, so routes can subscribe to non-financial events.
+		if planErr := n.planner.PlanDeliveries(txCtx, tx, tenantCtx, persistedEvent, normRes.LedgerEntries); planErr != nil {
+			return fmt.Errorf("plan deliveries for canonical_event %s: %w", canonicalEventID, planErr)
+		}
+		return nil
 	})
 }
 

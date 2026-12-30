@@ -57,6 +57,32 @@ func TestWorkerShutdownBudgets(t *testing.T) {
 	}
 }
 
+func TestComputeDeliverySlotCaps(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		workers   int
+		wantRoute int
+		wantTen   int
+	}{
+		{workers: 1, wantRoute: 1, wantTen: 1},
+		{workers: 2, wantRoute: 1, wantTen: 1},
+		{workers: 4, wantRoute: 2, wantTen: 3},
+		{workers: 20, wantRoute: 10, wantTen: 15},
+	} {
+		gotRoute, gotTen := computeDeliverySlotCaps(tc.workers)
+		if gotRoute != tc.wantRoute || gotTen != tc.wantTen {
+			t.Errorf("computeDeliverySlotCaps(%d) = (%d, %d), want (%d, %d)",
+				tc.workers, gotRoute, gotTen, tc.wantRoute, tc.wantTen)
+		}
+	}
+
+	route20, ten20 := computeDeliverySlotCaps(20)
+	if route20 >= ten20 || ten20 >= 20 {
+		t.Fatalf("at 20 workers, caps (%d, %d) must satisfy route < tenant < total", route20, ten20)
+	}
+}
+
 func TestCLIRejectsUnexpectedArgsAndEmptyMigrationsDir(t *testing.T) {
 	t.Parallel()
 

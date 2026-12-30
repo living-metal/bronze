@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -28,6 +30,15 @@ type testPools struct {
 	app      *pgxpool.Pool
 	appURL   config.Secret
 }
+
+var (
+	ledgerTables   = []string{"canonical_events", "ledger_entries", "transactions"}
+	deliveryTables = []string{"routes", "route_revisions", "deliveries", "delivery_attempts", "dlq_entries", "route_breaker_state", "route_breaker_leases"}
+	tenantTables   = slices.Concat([]string{"tenants", "api_keys", "sources", "raw_event_dedup", "raw_events"}, ledgerTables, deliveryTables)
+
+	appendOnlyDeliveryTables = []string{"route_revisions", "delivery_attempts"}
+	mutableDeliveryTables    = []string{"routes", "deliveries", "dlq_entries", "route_breaker_state"}
+)
 
 func setupIntegrationPools(t *testing.T) testPools {
 	t.Helper()
@@ -202,6 +213,81 @@ func insertCanonicalEventForRaw(ctx context.Context, tx pgx.Tx, canonicalID, raw
 	return nil
 }
 
+type deliverySeed struct {
+	routeID, deliveryID, canonicalID uuid.UUID
+}
+
+// insertDelivery plans one delivery of seed.canonicalID on seed.routeID. A nil parentID makes it an original.
+func insertDelivery(ctx context.Context, tx pgx.Tx, tc db.TenantContext, seed deliverySeed, parentID, batchID *uuid.UUID, actor, reason string) error {
+	_, err := tx.Exec(ctx, `
+		INSERT INTO public.deliveries (
+		  id, tenant_id, environment, route_id, route_revision, canonical_event_id, raw_event_id, raw_event_created_at,
+		  idempotency_key, max_attempts, parent_delivery_id, replay_batch_id, replay_actor, replay_reason
+		)
+		SELECT $1, $2, $3, $4, 1, id, raw_event_id, raw_event_created_at, $1::uuid::text, 3, $6, $7, $8, $9
+		FROM public.canonical_events
+		WHERE id = $5
+	`, seed.deliveryID, tc.TenantID, string(tc.Environment), seed.routeID, seed.canonicalID, parentID, batchID, actor, reason)
+	return err
+}
+
+// seedDeliveryRows inserts exactly one row into each delivery table for an existing canonical event.
+func seedDeliveryRows(ctx context.Context, t *testing.T, appPool *pgxpool.Pool, tc db.TenantContext, canonicalID uuid.UUID) deliverySeed {
+	t.Helper()
+	seed := deliverySeed{routeID: mustNewID(t), deliveryID: mustNewID(t), canonicalID: canonicalID}
+	revisionID, attemptID, dlqID := mustNewID(t), mustNewID(t), mustNewID(t)
+	env := string(tc.Environment)
+
+	if err := db.WithTenantTx(ctx, appPool, tc, func(txCtx context.Context, tx pgx.Tx) error {
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO public.routes (id, tenant_id, environment, name, destination_url, signing_secret_ciphertext)
+			VALUES ($1, $2, $3, 'Billing', 'https://billing.example.test/hooks', 'synthetic_ciphertext')
+		`, seed.routeID, tc.TenantID, env); err != nil {
+			return fmt.Errorf("insert routes: %w", err)
+		}
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO public.route_revisions (
+			  id, tenant_id, environment, route_id, revision, destination_url, payload_mode, max_attempts, timeout_ms,
+			  max_concurrency, rate_limit_per_sec, breaker_failure_threshold, breaker_cooldown_seconds
+			) VALUES ($1, $2, $3, $4, 1, 'https://billing.example.test/hooks', 'canonical', 3, 10000, 10, 100, 5, 30)
+		`, revisionID, tc.TenantID, env, seed.routeID); err != nil {
+			return fmt.Errorf("insert route_revisions: %w", err)
+		}
+		if err := insertDelivery(txCtx, tx, tc, seed, nil, nil, "", ""); err != nil {
+			return fmt.Errorf("insert deliveries: %w", err)
+		}
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO public.delivery_attempts (
+			  id, tenant_id, environment, delivery_id, route_id, route_revision, attempt_number, outcome, http_status, started_at, completed_at
+			) VALUES ($1, $2, $3, $4, $5, 1, 1, 'failed', 503, now(), now())
+		`, attemptID, tc.TenantID, env, seed.deliveryID, seed.routeID); err != nil {
+			return fmt.Errorf("insert delivery_attempts: %w", err)
+		}
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO public.dlq_entries (
+			  id, tenant_id, environment, delivery_id, route_id, canonical_event_id, failure_reason, last_http_status, attempt_count
+			) VALUES ($1, $2, $3, $4, $5, $6, 'attempts exhausted', 503, 1)
+		`, dlqID, tc.TenantID, env, seed.deliveryID, seed.routeID, canonicalID); err != nil {
+			return fmt.Errorf("insert dlq_entries: %w", err)
+		}
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO public.route_breaker_state (tenant_id, environment, route_id) VALUES ($1, $2, $3)
+		`, tc.TenantID, env, seed.routeID); err != nil {
+			return fmt.Errorf("insert route_breaker_state: %w", err)
+		}
+		if _, err := tx.Exec(txCtx, `
+			INSERT INTO public.route_breaker_leases (lease_token, tenant_id, environment, route_id, expires_at)
+			VALUES ($1, $2, $3, $4, now() + interval '1 minute')
+		`, mustNewID(t), tc.TenantID, env, seed.routeID); err != nil {
+			return fmt.Errorf("insert route_breaker_leases: %w", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seedDeliveryRows(%s, %s) failed: %v", tc.TenantID, tc.Environment, err)
+	}
+	return seed
+}
+
 func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 	pools := setupIntegrationPools(t)
 	ctx := t.Context()
@@ -288,10 +374,79 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		t.Fatalf("VerifyRuntimeReadiness() after restoring River grants error = %v", err)
 	}
 
-	// 2. Concurrent rollbacks from migration 2 must serialize cleanly via advisory lock:
-	// 2. Roll back migration 3 -> 2 (canonical ledger) and verify readiness fails closed
-	// when v0.2.0 tables are absent, then verify concurrent MigrateDown serialization
-	// across 2 -> 1 and refusal on 1 -> 0 without AllowDestructive.
+	// Every delivery table privilege is required, so readiness must fail when any single one is missing.
+	for _, table := range deliveryTables {
+		grants := "SELECT, INSERT, UPDATE"
+		switch {
+		case slices.Contains(appendOnlyDeliveryTables, table):
+			grants = "SELECT, INSERT"
+		case table == "route_breaker_leases":
+			grants = "SELECT, INSERT, DELETE"
+		}
+		t.Cleanup(func() {
+			if _, restoreErr := pools.migrator.Exec(context.WithoutCancel(ctx), "GRANT "+grants+" ON TABLE public."+table+" TO bronze_app"); restoreErr != nil {
+				t.Logf("cleanup restore public.%s grants: %v", table, restoreErr)
+			}
+		})
+		for privilege := range strings.SplitSeq(grants, ", ") {
+			if _, revokeErr := pools.migrator.Exec(ctx, "REVOKE "+privilege+" ON TABLE public."+table+" FROM bronze_app"); revokeErr != nil {
+				t.Fatalf("REVOKE %s on %s: %v", privilege, table, revokeErr)
+			}
+			if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err == nil {
+				t.Fatalf("VerifyRuntimeReadiness() succeeded with revoked %s on public.%s, want error", privilege, table)
+			}
+			if _, grantErr := pools.migrator.Exec(ctx, "GRANT "+privilege+" ON TABLE public."+table+" TO bronze_app"); grantErr != nil {
+				t.Fatalf("restore %s on %s: %v", privilege, table, grantErr)
+			}
+		}
+	}
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err != nil {
+		t.Fatalf("VerifyRuntimeReadiness() after restoring delivery grants error = %v", err)
+	}
+
+	// 2. Round-trip migration 4 (4 -> 3 -> 4): the rollback removes only the delivery tables,
+	// readiness fails closed without them and re-applying restores every privilege.
+	countTables := func(tables []string) int {
+		t.Helper()
+		var count int
+		if err := pools.migrator.QueryRow(ctx,
+			"SELECT count(*) FROM pg_tables WHERE schemaname = 'public' AND tablename = ANY($1)", tables,
+		).Scan(&count); err != nil {
+			t.Fatalf("count tables: %v", err)
+		}
+		return count
+	}
+	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
+		t.Fatalf("MigrateDown(4->3) error = %v", err)
+	}
+	if got := countTables(deliveryTables); got != 0 {
+		t.Fatalf("delivery tables after MigrateDown(4->3) = %d, want 0", got)
+	}
+	if got := countTables(ledgerTables); got != len(ledgerTables) {
+		t.Fatalf("ledger tables after MigrateDown(4->3) = %d, want %d", got, len(ledgerTables))
+	}
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err == nil {
+		t.Fatal("VerifyRuntimeReadiness() succeeded after rolling back migration 4, want error")
+	}
+	if err := db.MigrateUp(ctx, pools.migrator, db.MigrateOptions{
+		MigrationsFS: migrations.FS,
+		RiverSchema:  db.DefaultRiverSchema,
+	}); err != nil {
+		t.Fatalf("MigrateUp(3->4) error = %v", err)
+	}
+	if got := countTables(deliveryTables); got != len(deliveryTables) {
+		t.Fatalf("delivery tables after MigrateUp(3->4) = %d, want %d", got, len(deliveryTables))
+	}
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err != nil {
+		t.Fatalf("VerifyRuntimeReadiness() after MigrateUp(3->4) error = %v", err)
+	}
+
+	// Roll back migrations 4 -> 3 -> 2 and verify readiness fails closed when the v0.2.0 tables
+	// are absent, then verify concurrent MigrateDown serialization across 2 -> 1 and refusal on
+	// 1 -> 0 without AllowDestructive.
+	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
+		t.Fatalf("MigrateDown(4->3) error = %v", err)
+	}
 	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
 		t.Fatalf("MigrateDown(3->2) error = %v", err)
 	}
@@ -420,23 +575,26 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		}
 	}
 
-	// Upgrade populated schema 1 -> 2 -> 3 and verify all multi-tenant receipts survive into monthly partitions.
+	// Upgrade populated schema 1 -> 2 -> 3 -> 4 and verify all multi-tenant receipts survive into monthly partitions.
 	if err := db.MigrateUp(ctx, pools.migrator, db.MigrateOptions{
 		MigrationsFS: migrations.FS,
 		RiverSchema:  db.DefaultRiverSchema,
 	}); err != nil {
-		t.Fatalf("MigrateUp(populated 1->3) error = %v", err)
+		t.Fatalf("MigrateUp(populated 1->4) error = %v", err)
 	}
-	assertReceiptsPreserved("after populated upgrade 1->3")
+	assertReceiptsPreserved("after populated upgrade 1->4")
 
-	// Downgrade populated schema 3 -> 2 -> 1 and verify all multi-tenant receipts survive unpartitioned.
+	// Downgrade populated schema 4 -> 3 -> 2 -> 1 and verify all multi-tenant receipts survive unpartitioned.
+	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
+		t.Fatalf("MigrateDown(populated 4->3) error = %v", err)
+	}
 	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
 		t.Fatalf("MigrateDown(populated 3->2) error = %v", err)
 	}
 	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
 		t.Fatalf("MigrateDown(populated 2->1) error = %v", err)
 	}
-	assertReceiptsPreserved("after populated downgrade 3->2->1")
+	assertReceiptsPreserved("after populated downgrade 4->3->2->1")
 
 	// 4. Explicitly opt in to destructive rollback of migration 1, verify readiness fails closed, then MigrateUp.
 	if err := db.MigrateDownWithOptions(ctx, pools.migrator, migrations.FS, db.MigrateDownOptions{AllowDestructive: true}); err != nil {
@@ -455,18 +613,7 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		t.Fatalf("VerifyRuntimeReadiness() after re-migrate error = %v", err)
 	}
 
-	tables := []string{
-		"tenants",
-		"api_keys",
-		"sources",
-		"raw_event_dedup",
-		"raw_events",
-		"raw_events_default",
-		"canonical_events",
-		"ledger_entries",
-		"transactions",
-	}
-	for _, table := range tables {
+	for _, table := range append([]string{"raw_events_default"}, tenantTables...) {
 		var rlsEnabled, rlsForced bool
 		if err := pools.migrator.QueryRow(ctx, `
 			SELECT c.relrowsecurity, c.relforcerowsecurity
@@ -604,6 +751,7 @@ func TestRLSIntegration_FailClosedCrossTenantAndCrossEnv(t *testing.T) {
 		{tc: db.TenantContext{TenantID: tenantA, Environment: db.EnvSandbox}, sourceID: sourceASandbox, rawID: eventASandbox},
 		{tc: db.TenantContext{TenantID: tenantB, Environment: db.EnvLive}, sourceID: sourceBLive, rawID: eventBLive},
 	}
+	deliverySeeds := make([]deliverySeed, 0, len(ledgerScopes))
 	for _, scope := range ledgerScopes {
 		canonicalID := mustNewID(t)
 		if txErr := db.WithTenantTx(ctx, pools.app, scope.tc, func(txCtx context.Context, tx pgx.Tx) error {
@@ -629,13 +777,12 @@ func TestRLSIntegration_FailClosedCrossTenantAndCrossEnv(t *testing.T) {
 			return err
 		})
 		assertPGErrorCode(t, duplicateErr, "23505", "duplicate movement_key within one source")
+
+		deliverySeeds = append(deliverySeeds, seedDeliveryRows(ctx, t, pools.app, scope.tc, canonicalID))
 	}
 
-	ledgerTables := []string{"canonical_events", "ledger_entries", "transactions"}
-	allTables := append([]string{"tenants", "api_keys", "sources", "raw_event_dedup", "raw_events"}, ledgerTables...)
-
-	// 1. Fail-closed on unset context across all 8 tables (SELECT = 0, INSERT rejected).
-	for _, table := range allTables {
+	// 1. Fail-closed on unset context across all 14 tables (SELECT = 0, INSERT rejected).
+	for _, table := range tenantTables {
 		var count int
 		if scanErr := pools.app.QueryRow(ctx, "SELECT count(*) FROM public."+table).Scan(&count); scanErr != nil {
 			t.Fatalf("unset-context SELECT on %s returned error: %v", table, scanErr)
@@ -681,7 +828,7 @@ func TestRLSIntegration_FailClosedCrossTenantAndCrossEnv(t *testing.T) {
 			if _, execErr := checkTx.Exec(ctx, "SELECT set_config('app.tenant_id', $1, true), set_config('app.environment', $2, true)", tcCase.tid, tcCase.env); execErr != nil {
 				t.Fatalf("%s set_config: %v", tcCase.name, execErr)
 			}
-			for _, table := range allTables {
+			for _, table := range tenantTables {
 				var count int
 				if scanErr := checkTx.QueryRow(ctx, "SELECT count(*) FROM public."+table).Scan(&count); scanErr != nil {
 					t.Fatalf("%s SELECT on %s returned error: %v", tcCase.name, table, scanErr)
@@ -693,11 +840,11 @@ func TestRLSIntegration_FailClosedCrossTenantAndCrossEnv(t *testing.T) {
 		})
 	}
 
-	// 3. Cross-tenant & cross-env isolation across all 8 tables. Each scope was seeded with exactly
-	// one row per ledger table, so any other count means a leak or a hidden own row.
+	// 3. Cross-tenant & cross-env isolation across all 14 tables. Each scope was seeded with exactly
+	// one row per ledger and delivery table, so any other count means a leak or a hidden own row.
 	for _, scope := range ledgerScopes {
 		if txErr := db.WithTenantTx(ctx, pools.app, scope.tc, func(txCtx context.Context, tx pgx.Tx) error {
-			for _, table := range ledgerTables {
+			for _, table := range slices.Concat(ledgerTables, deliveryTables) {
 				var visible, own int
 				if err := tx.QueryRow(txCtx,
 					"SELECT count(*), count(*) FILTER (WHERE tenant_id = $1 AND environment = $2) FROM public."+table,
@@ -709,9 +856,19 @@ func TestRLSIntegration_FailClosedCrossTenantAndCrossEnv(t *testing.T) {
 					return fmt.Errorf("%s rows (visible, own) = (%d, %d), want (1, 1)", table, visible, own)
 				}
 			}
+			// An unfiltered UPDATE must reach only the row of the current scope.
+			for _, table := range mutableDeliveryTables {
+				tag, err := tx.Exec(txCtx, "UPDATE public."+table+" SET updated_at = now()")
+				if err != nil {
+					return fmt.Errorf("update %s: %w", table, err)
+				}
+				if tag.RowsAffected() != 1 {
+					return fmt.Errorf("unfiltered UPDATE on %s affected %d rows, want 1", table, tag.RowsAffected())
+				}
+			}
 			return nil
 		}); txErr != nil {
-			t.Fatalf("ledger isolation for %s/%s failed: %v", scope.tc.TenantID, scope.tc.Environment, txErr)
+			t.Fatalf("row isolation for %s/%s failed: %v", scope.tc.TenantID, scope.tc.Environment, txErr)
 		}
 	}
 
@@ -825,21 +982,64 @@ func TestRLSIntegration_FailClosedCrossTenantAndCrossEnv(t *testing.T) {
 	})
 	assertPGErrorCode(t, spoofEnvDedupErr, "42501", "cross-env INSERT raw_event_dedup")
 
-	// 6. bronze_app must have no DELETE privilege on any of the 8 tables and no UPDATE privilege
-	// on the append-only ledger tables.
-	for _, table := range []string{"canonical_events", "ledger_entries"} {
+	// Copy each delivery row under a foreign tenant or environment: WITH CHECK must reject all six tables.
+	for _, spoof := range []db.TenantContext{
+		{TenantID: tenantB, Environment: db.EnvLive},
+		{TenantID: tenantA, Environment: db.EnvSandbox},
+	} {
+		for _, table := range deliveryTables {
+			spoofErr := db.WithTenantTx(ctx, pools.app, tcALive, func(txCtx context.Context, tx pgx.Tx) error {
+				_, execErr := tx.Exec(txCtx, `
+					INSERT INTO public.`+table+`
+					SELECT (jsonb_populate_record(r, jsonb_build_object('tenant_id', $1::uuid, 'environment', $2::text))).*
+					FROM public.`+table+` r
+				`, spoof.TenantID, string(spoof.Environment))
+				return execErr
+			})
+			assertPGErrorCode(t, spoofErr, "42501", fmt.Sprintf("INSERT %s spoofing %s/%s", table, spoof.TenantID, spoof.Environment))
+		}
+	}
+
+	// A delivery may not reference a route from another tenant or environment.
+	for i, foreign := range deliverySeeds[1:] {
+		fkErr := db.WithTenantTx(ctx, pools.app, tcALive, func(txCtx context.Context, tx pgx.Tx) error {
+			return insertDelivery(txCtx, tx, tcALive, deliverySeed{
+				routeID: foreign.routeID, deliveryID: mustNewID(t), canonicalID: deliverySeeds[0].canonicalID,
+			}, nil, nil, "", "")
+		})
+		assertPGErrorCode(t, fkErr, "23503", fmt.Sprintf("delivery referencing foreign route %d", i))
+	}
+
+	// 6. bronze_app must have no DELETE privilege on immutable/history tables and no UPDATE
+	// privilege on append-only or lease tables.
+	for _, table := range append([]string{"canonical_events", "ledger_entries", "route_breaker_leases"}, appendOnlyDeliveryTables...) {
 		updErr := db.WithTenantTx(ctx, pools.app, tcALive, func(txCtx context.Context, tx pgx.Tx) error {
-			_, execErr := tx.Exec(txCtx, "UPDATE public."+table+" SET metadata = '{}'::jsonb")
+			_, execErr := tx.Exec(txCtx, "UPDATE public."+table+" SET created_at = now()")
 			return execErr
 		})
 		assertPGErrorCode(t, updErr, "42501", "UPDATE public."+table+" as bronze_app")
 	}
-	for _, table := range allTables {
+	for _, table := range tenantTables {
+		if table == "route_breaker_leases" {
+			continue // breaker leases are explicitly deleted on Release (still RLS-isolated per tenant/env)
+		}
 		delErr := db.WithTenantTx(ctx, pools.app, tcALive, func(txCtx context.Context, tx pgx.Tx) error {
 			_, execErr := tx.Exec(txCtx, "DELETE FROM public."+table)
 			return execErr
 		})
 		assertPGErrorCode(t, delErr, "42501", "DELETE public."+table+" as bronze_app")
+	}
+
+	// The table owner is stopped by triggers instead of grants.
+	for _, table := range appendOnlyDeliveryTables {
+		_, ownerUpdErr := pools.migrator.Exec(ctx, "UPDATE public."+table+" SET created_at = now()")
+		assertPGErrorCode(t, ownerUpdErr, "55000", "UPDATE public."+table+" as bronze_migrator")
+	}
+	for _, table := range []string{"routes", "route_revisions", "deliveries", "delivery_attempts", "dlq_entries"} {
+		_, ownerDelErr := pools.migrator.Exec(ctx, "DELETE FROM public."+table)
+		assertPGErrorCode(t, ownerDelErr, "55000", "DELETE public."+table+" as bronze_migrator")
+		_, ownerTruncErr := pools.migrator.Exec(ctx, "TRUNCATE public."+table+" CASCADE")
+		assertPGErrorCode(t, ownerTruncErr, "55000", "TRUNCATE public."+table+" as bronze_migrator")
 	}
 
 	// 7. Tenant A (sandbox) sees its own rows and not live.
@@ -854,6 +1054,66 @@ func TestRLSIntegration_FailClosedCrossTenantAndCrossEnv(t *testing.T) {
 		return nil
 	}); txErr != nil {
 		t.Fatalf("Tenant A sandbox assertions failed: %v", txErr)
+	}
+}
+
+func TestRLSIntegration_DeliveryAndReplayUniqueness(t *testing.T) {
+	pools := setupIntegrationPools(t)
+	ctx := t.Context()
+
+	tenantID := mustNewID(t)
+	provisionTenant(ctx, t, pools.migrator, tenantID, "tenant-dlv-"+tenantID.String()[24:])
+	sourceID, _, _ := seedTenantEnvResources(ctx, t, pools.app, tenantID, db.EnvSandbox, "dlvu")
+	tc := db.TenantContext{TenantID: tenantID, Environment: db.EnvSandbox}
+
+	rawID, canonicalID := mustNewID(t), mustNewID(t)
+	if err := db.WithTenantTx(ctx, pools.app, tc, func(txCtx context.Context, tx pgx.Tx) error {
+		if _, err := sqlcgen.New(tx).InsertRawEvent(txCtx, sqlcgen.InsertRawEventParams{
+			ID:                rawID,
+			CreatedAt:         time.Now().UTC(),
+			TenantID:          tenantID,
+			Environment:       string(tc.Environment),
+			SourceID:          sourceID,
+			ExternalEventID:   "evt_delivery_unique_001",
+			Provider:          "stripe",
+			ProviderEventType: "charge.succeeded",
+			Headers:           []byte(`{}`),
+			Payload:           []byte(`{}`),
+			PayloadSha256:     syntheticSHA256(`{}`),
+			ContentType:       "application/json",
+			RequestID:         "req-delivery-unique",
+		}); err != nil {
+			return err
+		}
+		return insertCanonicalEventForRaw(txCtx, tx, canonicalID, rawID)
+	}); err != nil {
+		t.Fatalf("seed canonical event: %v", err)
+	}
+	original := seedDeliveryRows(ctx, t, pools.app, tc, canonicalID)
+	batchID, otherBatchID := mustNewID(t), mustNewID(t)
+
+	for _, tt := range []struct {
+		name          string
+		parent, batch *uuid.UUID
+		actor, reason string
+		wantCode      string
+	}{
+		{name: "second original for the same event and route", wantCode: "23505"},
+		{name: "first replay", parent: &original.deliveryID, batch: &batchID, actor: "ops", reason: "receiver fixed"},
+		{name: "same parent twice in one batch", parent: &original.deliveryID, batch: &batchID, actor: "ops", reason: "receiver fixed", wantCode: "23505"},
+		{name: "same parent in a later batch", parent: &original.deliveryID, batch: &otherBatchID, actor: "ops", reason: "receiver fixed again"},
+		{name: "replay without an actor", parent: &original.deliveryID, batch: &otherBatchID, reason: "receiver fixed", wantCode: "23514"},
+		{name: "replay without a parent", batch: &otherBatchID, actor: "ops", reason: "receiver fixed", wantCode: "23514"},
+	} {
+		seed := deliverySeed{routeID: original.routeID, deliveryID: mustNewID(t), canonicalID: canonicalID}
+		err := db.WithTenantTx(ctx, pools.app, tc, func(txCtx context.Context, tx pgx.Tx) error {
+			return insertDelivery(txCtx, tx, tc, seed, tt.parent, tt.batch, tt.actor, tt.reason)
+		})
+		if tt.wantCode != "" {
+			assertPGErrorCode(t, err, tt.wantCode, tt.name)
+		} else if err != nil {
+			t.Fatalf("%s error = %v", tt.name, err)
+		}
 	}
 }
 

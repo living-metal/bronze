@@ -18,10 +18,12 @@ import (
 	"github.com/living-metal/bronze/internal/buildinfo"
 	"github.com/living-metal/bronze/internal/crypto"
 	"github.com/living-metal/bronze/internal/db"
+	"github.com/living-metal/bronze/internal/delivery"
 	"github.com/living-metal/bronze/internal/ingest"
 	"github.com/living-metal/bronze/internal/ledger"
 	"github.com/living-metal/bronze/internal/probe"
 	"github.com/living-metal/bronze/internal/queue"
+	"github.com/living-metal/bronze/internal/routing"
 )
 
 const readinessPingTimeout = 3 * time.Second
@@ -55,6 +57,9 @@ func newServeCmd(rootOpts *rootOptions) *cobra.Command {
 				ingester      api.Ingester
 				authenticator api.KeyAuthenticator
 				ledgerStore   ledger.QueryStore
+				routeSvc      routing.Service
+				deliveryStore delivery.QueryStore
+				replaySvc     delivery.ReplayService
 			)
 
 			if !cfg.DatabaseURL.IsEmpty() {
@@ -91,6 +96,16 @@ func newServeCmd(rootOpts *rootOptions) *cobra.Command {
 					return fmt.Errorf("init river client: %w", riverErr)
 				}
 
+				deliveryStore, err = delivery.NewPostgresQueryStore(pool)
+				if err != nil {
+					return fmt.Errorf("init delivery query store: %w", err)
+				}
+
+				replaySvc, err = delivery.NewPostgresReplayService(pool, riverClient)
+				if err != nil {
+					return fmt.Errorf("init replay service: %w", err)
+				}
+
 				if !cfg.EncryptionKey.IsEmpty() {
 					keyring, krErr := crypto.NewKeyringFromConfig(
 						cfg.EncryptionKeyVersion,
@@ -117,8 +132,13 @@ func newServeCmd(rootOpts *rootOptions) *cobra.Command {
 					stopPruner := ingesterSvc.StartCachePruner(ctx, 0)
 					defer stopPruner()
 					ingester = ingesterSvc
+
+					routeSvc, err = routing.NewPostgresService(pool, riverClient, keyring)
+					if err != nil {
+						return fmt.Errorf("init route service: %w", err)
+					}
 				} else {
-					logger.Warn("BRONZE_ENCRYPTION_KEY is unset; POST /v1/ingest/{source_id} and /readyz will return 503 until configured")
+					logger.Warn("BRONZE_ENCRYPTION_KEY is unset; POST /v1/ingest/{source_id}, /v1/routes and /readyz will return 503 until configured")
 				}
 
 				checks := []probe.NamedCheck{
@@ -148,6 +168,9 @@ func newServeCmd(rootOpts *rootOptions) *cobra.Command {
 				Ingester:            ingester,
 				Authenticator:       authenticator,
 				Ledger:              ledgerStore,
+				Routes:              routeSvc,
+				Deliveries:          deliveryStore,
+				Replay:              replaySvc,
 				MaxIngestBodyBytes:  cfg.MaxIngestBodyBytes,
 				MaxConcurrentIngest: cfg.MaxConcurrentIngest,
 				IngestTimeout:       cfg.IngestTimeout,

@@ -6,40 +6,90 @@ package sqlcgen
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 )
 
 type Querier interface {
 	CheckSourceForIngest(ctx context.Context, id uuid.UUID) (CheckSourceForIngestRow, error)
+	// This and the other single-delivery transitions compare attempt_count and status before they write. No row means
+	// another worker moved the delivery on, so the caller must not record its own result over it.
+	// mark_uncertain only ever sets the flag: a later success does not settle an earlier unknown outcome.
+	ClaimDeliveryAttempt(ctx context.Context, arg ClaimDeliveryAttemptParams) (ClaimDeliveryAttemptRow, error)
 	ClearSecondarySourceSecret(ctx context.Context, id uuid.UUID) (ClearSecondarySourceSecretRow, error)
+	CommitRouteBreakerAcquire(ctx context.Context, arg CommitRouteBreakerAcquireParams) error
+	CompleteDeliveryDelivered(ctx context.Context, arg CompleteDeliveryDeliveredParams) (CompleteDeliveryDeliveredRow, error)
 	ComputeTransactionCumulativeTotals(ctx context.Context, arg ComputeTransactionCumulativeTotalsParams) (ComputeTransactionCumulativeTotalsRow, error)
 	CreateAPIKey(ctx context.Context, arg CreateAPIKeyParams) (CreateAPIKeyRow, error)
 	CreateSource(ctx context.Context, arg CreateSourceParams) (CreateSourceRow, error)
 	CreateTenant(ctx context.Context, arg CreateTenantParams) (Tenant, error)
+	DeferDeliveryCircuitOpen(ctx context.Context, arg DeferDeliveryCircuitOpenParams) (DeferDeliveryCircuitOpenRow, error)
+	DeleteRouteBreakerLease(ctx context.Context, arg DeleteRouteBreakerLeaseParams) (DeleteRouteBreakerLeaseRow, error)
+	EscalateDeliveryToDLQ(ctx context.Context, arg EscalateDeliveryToDLQParams) (EscalateDeliveryToDLQRow, error)
 	GetAPIKeyByID(ctx context.Context, id uuid.UUID) (GetAPIKeyByIDRow, error)
 	GetCanonicalEventByID(ctx context.Context, id uuid.UUID) (CanonicalEvent, error)
+	GetDLQEntryByID(ctx context.Context, id uuid.UUID) (DlqEntry, error)
+	GetDeliveryByID(ctx context.Context, id uuid.UUID) (Delivery, error)
+	GetDeliveryForUpdate(ctx context.Context, id uuid.UUID) (Delivery, error)
 	GetRawEventByID(ctx context.Context, id uuid.UUID) (RawEvent, error)
 	GetRawEventByKey(ctx context.Context, arg GetRawEventByKeyParams) (RawEvent, error)
 	GetRawEventDedup(ctx context.Context, arg GetRawEventDedupParams) (RawEventDedup, error)
+	GetRouteBreakerStateForUpdate(ctx context.Context, arg GetRouteBreakerStateForUpdateParams) (RouteBreakerState, error)
+	GetRouteByID(ctx context.Context, id uuid.UUID) (Route, error)
+	// Holds off route updates, but not other delivery workers on the same route.
+	GetRouteByIDForShare(ctx context.Context, id uuid.UUID) (Route, error)
+	// NO KEY: still serializes route updates, without blocking foreign key checks from delivery workers.
+	GetRouteByIDForUpdate(ctx context.Context, id uuid.UUID) (Route, error)
+	GetRouteRevision(ctx context.Context, arg GetRouteRevisionParams) (RouteRevision, error)
 	GetSourceByID(ctx context.Context, id uuid.UUID) (GetSourceByIDRow, error)
 	GetTenantByID(ctx context.Context, id uuid.UUID) (Tenant, error)
 	GetTransactionByID(ctx context.Context, id uuid.UUID) (Transaction, error)
 	GetTransactionForUpdate(ctx context.Context, arg GetTransactionForUpdateParams) (Transaction, error)
 	InsertCanonicalEvent(ctx context.Context, arg InsertCanonicalEventParams) (InsertCanonicalEventRow, error)
+	InsertDLQEntryIfNotExists(ctx context.Context, arg InsertDLQEntryIfNotExistsParams) (InsertDLQEntryIfNotExistsRow, error)
+	InsertDeliveryAttempt(ctx context.Context, arg InsertDeliveryAttemptParams) (InsertDeliveryAttemptRow, error)
+	// No conflict target: originals and replays are deduplicated by two different partial unique indexes.
+	InsertDeliveryIfNotExists(ctx context.Context, arg InsertDeliveryIfNotExistsParams) (InsertDeliveryIfNotExistsRow, error)
 	InsertLedgerEntry(ctx context.Context, arg InsertLedgerEntryParams) (InsertLedgerEntryRow, error)
 	InsertRawEvent(ctx context.Context, arg InsertRawEventParams) (InsertRawEventRow, error)
 	InsertRawEventDedup(ctx context.Context, arg InsertRawEventDedupParams) (InsertRawEventDedupRow, error)
+	InsertRoute(ctx context.Context, arg InsertRouteParams) (InsertRouteRow, error)
+	InsertRouteRevision(ctx context.Context, arg InsertRouteRevisionParams) (InsertRouteRevisionRow, error)
 	InsertTransactionIfNotExists(ctx context.Context, arg InsertTransactionIfNotExistsParams) (uuid.UUID, error)
 	ListAPIKeys(ctx context.Context) ([]ListAPIKeysRow, error)
+	ListDeliveryAttempts(ctx context.Context, arg ListDeliveryAttemptsParams) ([]DeliveryAttempt, error)
 	ListLedgerEntriesByTransactionAfterCursor(ctx context.Context, arg ListLedgerEntriesByTransactionAfterCursorParams) ([]LedgerEntry, error)
 	ListLedgerEntriesByTransactionFirstPage(ctx context.Context, arg ListLedgerEntriesByTransactionFirstPageParams) ([]LedgerEntry, error)
+	// Takes no lock. Before planning a delivery as paused, read the route again with GetRouteByIDForShare:
+	// a resume that committed in between would leave the delivery paused with no job.
+	ListPlannableRoutes(ctx context.Context, arg ListPlannableRoutesParams) ([]ListPlannableRoutesRow, error)
 	ListRawEvents(ctx context.Context, limit int32) ([]ListRawEventsRow, error)
+	ListRouteRevisions(ctx context.Context, arg ListRouteRevisionsParams) ([]RouteRevision, error)
 	ListSources(ctx context.Context) ([]ListSourcesRow, error)
 	LockTenantForIngest(ctx context.Context) (string, error)
+	MarkDLQEntryReplayed(ctx context.Context, arg MarkDLQEntryReplayedParams) (MarkDLQEntryReplayedRow, error)
+	// Lock the route with GetRouteByIDForShare and confirm it is still inactive before locking the
+	// delivery. Otherwise a concurrent resume can miss this row and leave it paused forever.
+	PauseDelivery(ctx context.Context, arg PauseDeliveryParams) (PauseDeliveryRow, error)
+	// An in_flight request cannot be recalled, so its worker records the result and then pauses it.
+	PauseRoutePendingDeliveries(ctx context.Context, arg PauseRoutePendingDeliveriesParams) ([]uuid.UUID, error)
+	// Run this after locking the breaker state, never in the same statement: it needs a snapshot that
+	// includes leases committed while it waited for the lock.
+	PruneAndCountRouteBreakerLeases(ctx context.Context, arg PruneAndCountRouteBreakerLeasesParams) (PruneAndCountRouteBreakerLeasesRow, error)
+	// Hold the GetRouteByIDForUpdate lock in every transaction that runs a batch. Workers lock deliveries under
+	// the shared route lock, and SKIP LOCKED would leave such a row paused forever.
+	ResumeRoutePausedDeliveries(ctx context.Context, arg ResumeRoutePausedDeliveriesParams) ([]ResumeRoutePausedDeliveriesRow, error)
 	RevokeAPIKey(ctx context.Context, id uuid.UUID) (RevokeAPIKeyRow, error)
+	RotateRouteSigningSecret(ctx context.Context, arg RotateRouteSigningSecretParams) (RotateRouteSigningSecretRow, error)
 	RotateSourceSecrets(ctx context.Context, arg RotateSourceSecretsParams) (RotateSourceSecretsRow, error)
+	SnoozeDelivery(ctx context.Context, arg SnoozeDeliveryParams) (SnoozeDeliveryRow, error)
+	UpdateRoute(ctx context.Context, arg UpdateRouteParams) (UpdateRouteRow, error)
+	UpdateRouteBreakerState(ctx context.Context, arg UpdateRouteBreakerStateParams) (time.Time, error)
+	UpdateRouteStatus(ctx context.Context, arg UpdateRouteStatusParams) (UpdateRouteStatusRow, error)
 	UpdateTransactionProjection(ctx context.Context, arg UpdateTransactionProjectionParams) (UpdateTransactionProjectionRow, error)
+	// The no-op update locks an existing row, so one round trip both creates and locks the state.
+	UpsertAndLockRouteBreakerState(ctx context.Context, arg UpsertAndLockRouteBreakerStateParams) (RouteBreakerState, error)
 }
 
 var _ Querier = (*Queries)(nil)

@@ -92,12 +92,20 @@ type Config struct {
 	DBMaxConns          int32
 	DBMinConns          int32
 
-	RiverSchema         string
-	RiverPollOnly       bool
-	WorkerMaxWorkers    int
-	WorkerFetchCooldown time.Duration
-	WorkerJobTimeout    time.Duration
-	WorkerRescueAfter   time.Duration
+	RiverSchema              string
+	RiverPollOnly            bool
+	WorkerMaxWorkers         int
+	WorkerDeliveryMaxWorkers int
+	WorkerFetchCooldown      time.Duration
+	WorkerJobTimeout         time.Duration
+	WorkerRescueAfter        time.Duration
+
+	DeliveryBreakerStore        string
+	DeliveryBaseBackoff         time.Duration
+	DeliveryMaxBackoff          time.Duration
+	DeliveryMaxResponseBytes    int64
+	DeliveryMaxCircuitDeferrals int
+	DeliveryDeferralMaxJitter   time.Duration
 
 	EncryptionKey          Secret
 	EncryptionKeyVersion   int32
@@ -107,43 +115,52 @@ type Config struct {
 }
 
 const (
-	defaultWorkerMaxWorkers = 32
+	defaultWorkerMaxWorkers         = 24
+	defaultWorkerDeliveryMaxWorkers = 20
 	// reservedWorkerConns keeps pool connections free for River's LISTEN connection,
 	// job fetching, job completion and leader election.
 	reservedWorkerConns = 4
 )
 
-// maxWorkersForPool returns the most job workers a pool of maxConns can serve.
+// maxWorkersForPool returns the most job workers, across both queues, that a pool of maxConns
+// can serve. Tiny pools still get one worker per queue so local setups start.
 func maxWorkersForPool(maxConns int32) int {
-	return max(1, int(maxConns)-reservedWorkerConns)
+	return max(2, int(maxConns)-reservedWorkerConns)
 }
 
 // Defaults returns a Config populated with safe local-development defaults.
 func Defaults() Config {
 	return Config{
-		HTTPAddr:              ":8080",
-		ReadHeaderTimeout:     5 * time.Second,
-		ReadTimeout:           15 * time.Second,
-		WriteTimeout:          30 * time.Second,
-		IdleTimeout:           60 * time.Second,
-		ShutdownTimeout:       15 * time.Second,
-		MaxIngestBodyBytes:    1 << 20, // 1 MiB
-		MaxConcurrentIngest:   256,
-		IngestTimeout:         5 * time.Second,
-		LogLevel:              "info",
-		LogFormat:             "json",
-		DBSimpleProtocol:      false,
-		DBMaxConns:            50,
-		DBMinConns:            2,
-		RiverSchema:           "river",
-		RiverPollOnly:         false,
-		WorkerMaxWorkers:      defaultWorkerMaxWorkers,
-		WorkerFetchCooldown:   5 * time.Millisecond,
-		WorkerJobTimeout:      1 * time.Minute,
-		WorkerRescueAfter:     5 * time.Minute,
-		EncryptionKeyVersion:  1,
-		SourceCacheTTL:        60 * time.Second,
-		SourceRefreshCooldown: 5 * time.Second,
+		HTTPAddr:                    ":8080",
+		ReadHeaderTimeout:           5 * time.Second,
+		ReadTimeout:                 15 * time.Second,
+		WriteTimeout:                30 * time.Second,
+		IdleTimeout:                 60 * time.Second,
+		ShutdownTimeout:             15 * time.Second,
+		MaxIngestBodyBytes:          1 << 20, // 1 MiB
+		MaxConcurrentIngest:         256,
+		IngestTimeout:               5 * time.Second,
+		LogLevel:                    "info",
+		LogFormat:                   "json",
+		DBSimpleProtocol:            false,
+		DBMaxConns:                  50,
+		DBMinConns:                  2,
+		RiverSchema:                 "river",
+		RiverPollOnly:               false,
+		WorkerMaxWorkers:            defaultWorkerMaxWorkers,
+		WorkerDeliveryMaxWorkers:    defaultWorkerDeliveryMaxWorkers,
+		WorkerFetchCooldown:         5 * time.Millisecond,
+		WorkerJobTimeout:            1 * time.Minute,
+		WorkerRescueAfter:           5 * time.Minute,
+		DeliveryBreakerStore:        "memory",
+		DeliveryBaseBackoff:         2 * time.Second,
+		DeliveryMaxBackoff:          5 * time.Minute,
+		DeliveryMaxResponseBytes:    4096,
+		DeliveryMaxCircuitDeferrals: 10,
+		DeliveryDeferralMaxJitter:   30 * time.Second,
+		EncryptionKeyVersion:        1,
+		SourceCacheTTL:              60 * time.Second,
+		SourceRefreshCooldown:       5 * time.Second,
 	}
 }
 
@@ -174,6 +191,9 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	if v, ok := lookupNonEmpty(lookup, "BRONZE_RIVER_SCHEMA"); ok {
 		cfg.RiverSchema = v
 	}
+	if v, ok := lookupNonEmpty(lookup, "BRONZE_DELIVERY_BREAKER_STORE"); ok {
+		cfg.DeliveryBreakerStore = strings.ToLower(v)
+	}
 	if v, ok := lookupNonEmpty(lookup, "BRONZE_ENCRYPTION_KEY"); ok {
 		cfg.EncryptionKey = Secret(v)
 	}
@@ -203,11 +223,13 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	if cfg.MaxConcurrentIngest, err = parseIntEnv(lookup, "BRONZE_MAX_CONCURRENT_INGEST", cfg.MaxConcurrentIngest); err != nil {
 		return Config{}, err
 	}
-	// Shrink only the default to fit a small pool, so a serve-only deployment still starts.
-	cfg.WorkerMaxWorkers = min(cfg.WorkerMaxWorkers, maxWorkersForPool(cfg.DBMaxConns))
 	if cfg.WorkerMaxWorkers, err = parseIntEnv(lookup, "BRONZE_WORKER_MAX_WORKERS", cfg.WorkerMaxWorkers); err != nil {
 		return Config{}, err
 	}
+	if cfg.WorkerDeliveryMaxWorkers, err = parseIntEnv(lookup, "BRONZE_WORKER_DELIVERY_MAX_WORKERS", cfg.WorkerDeliveryMaxWorkers); err != nil {
+		return Config{}, err
+	}
+	fitDefaultWorkers(lookup, &cfg)
 	if cfg.ReadHeaderTimeout, err = parseDurationEnv(lookup, "BRONZE_HTTP_READ_HEADER_TIMEOUT", cfg.ReadHeaderTimeout); err != nil {
 		return Config{}, err
 	}
@@ -235,6 +257,21 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 	if cfg.WorkerRescueAfter, err = parseDurationEnv(lookup, "BRONZE_WORKER_RESCUE_AFTER", cfg.WorkerRescueAfter); err != nil {
 		return Config{}, err
 	}
+	if cfg.DeliveryBaseBackoff, err = parseDurationEnv(lookup, "BRONZE_DELIVERY_BASE_BACKOFF", cfg.DeliveryBaseBackoff); err != nil {
+		return Config{}, err
+	}
+	if cfg.DeliveryMaxBackoff, err = parseDurationEnv(lookup, "BRONZE_DELIVERY_MAX_BACKOFF", cfg.DeliveryMaxBackoff); err != nil {
+		return Config{}, err
+	}
+	if cfg.DeliveryMaxResponseBytes, err = parseInt64Env(lookup, "BRONZE_DELIVERY_MAX_RESPONSE_BYTES", cfg.DeliveryMaxResponseBytes); err != nil {
+		return Config{}, err
+	}
+	if cfg.DeliveryMaxCircuitDeferrals, err = parseIntEnv(lookup, "BRONZE_DELIVERY_MAX_CIRCUIT_DEFERRALS", cfg.DeliveryMaxCircuitDeferrals); err != nil {
+		return Config{}, err
+	}
+	if cfg.DeliveryDeferralMaxJitter, err = parseDurationEnv(lookup, "BRONZE_DELIVERY_DEFERRAL_MAX_JITTER", cfg.DeliveryDeferralMaxJitter); err != nil {
+		return Config{}, err
+	}
 	if cfg.SourceCacheTTL, err = parseDurationEnv(lookup, "BRONZE_SOURCE_CACHE_TTL", cfg.SourceCacheTTL); err != nil {
 		return Config{}, err
 	}
@@ -246,6 +283,26 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// fitDefaultWorkers shrinks worker counts the operator left unset so both queues fit the pool,
+// which lets a serve-only deployment with a small pool still start. Explicit counts never change.
+func fitDefaultWorkers(lookup func(string) (string, bool), cfg *Config) {
+	limit := maxWorkersForPool(cfg.DBMaxConns)
+	_, workersSet := lookupNonEmpty(lookup, "BRONZE_WORKER_MAX_WORKERS")
+	_, deliverySet := lookupNonEmpty(lookup, "BRONZE_WORKER_DELIVERY_MAX_WORKERS")
+	switch {
+	case workersSet && deliverySet:
+	case workersSet:
+		cfg.WorkerDeliveryMaxWorkers = min(cfg.WorkerDeliveryMaxWorkers, max(1, limit-cfg.WorkerMaxWorkers))
+	case deliverySet:
+		cfg.WorkerMaxWorkers = min(cfg.WorkerMaxWorkers, max(1, limit-cfg.WorkerDeliveryMaxWorkers))
+	default:
+		if total := cfg.WorkerMaxWorkers + cfg.WorkerDeliveryMaxWorkers; total > limit {
+			cfg.WorkerDeliveryMaxWorkers = max(1, limit*cfg.WorkerDeliveryMaxWorkers/total)
+			cfg.WorkerMaxWorkers = limit - cfg.WorkerDeliveryMaxWorkers
+		}
+	}
 }
 
 // Validate checks configuration invariants and returns an error if invalid.
@@ -287,9 +344,13 @@ func (c Config) Validate() error {
 	if c.WorkerMaxWorkers <= 0 {
 		return errors.New("BRONZE_WORKER_MAX_WORKERS must be positive")
 	}
-	if limit := maxWorkersForPool(c.DBMaxConns); c.WorkerMaxWorkers > limit {
-		return fmt.Errorf("BRONZE_WORKER_MAX_WORKERS %d must not exceed %d (BRONZE_DB_MAX_CONNS %d minus %d reserved for River)",
-			c.WorkerMaxWorkers, limit, c.DBMaxConns, reservedWorkerConns)
+	if c.WorkerDeliveryMaxWorkers <= 0 {
+		return errors.New("BRONZE_WORKER_DELIVERY_MAX_WORKERS must be positive")
+	}
+	// Subtract instead of adding the two counts, which could overflow.
+	if limit := maxWorkersForPool(c.DBMaxConns); c.WorkerMaxWorkers > limit-c.WorkerDeliveryMaxWorkers {
+		return fmt.Errorf("BRONZE_WORKER_MAX_WORKERS %d plus BRONZE_WORKER_DELIVERY_MAX_WORKERS %d must not exceed %d (BRONZE_DB_MAX_CONNS %d, with %d reserved for River)",
+			c.WorkerMaxWorkers, c.WorkerDeliveryMaxWorkers, limit, c.DBMaxConns, reservedWorkerConns)
 	}
 	if c.WorkerFetchCooldown <= 0 {
 		return errors.New("BRONZE_WORKER_FETCH_COOLDOWN must be positive")
@@ -299,6 +360,26 @@ func (c Config) Validate() error {
 	}
 	if c.WorkerRescueAfter <= c.WorkerJobTimeout {
 		return errors.New("BRONZE_WORKER_RESCUE_AFTER must be greater than BRONZE_WORKER_JOB_TIMEOUT")
+	}
+	switch c.DeliveryBreakerStore {
+	case "memory", "postgres":
+	default:
+		return fmt.Errorf("invalid BRONZE_DELIVERY_BREAKER_STORE %q: must be memory or postgres", c.DeliveryBreakerStore)
+	}
+	if c.DeliveryBaseBackoff <= 0 {
+		return errors.New("BRONZE_DELIVERY_BASE_BACKOFF must be positive")
+	}
+	if c.DeliveryMaxBackoff < c.DeliveryBaseBackoff {
+		return errors.New("BRONZE_DELIVERY_MAX_BACKOFF must be at least BRONZE_DELIVERY_BASE_BACKOFF")
+	}
+	if c.DeliveryMaxResponseBytes < 256 || c.DeliveryMaxResponseBytes > 4096 {
+		return errors.New("BRONZE_DELIVERY_MAX_RESPONSE_BYTES must be between 256 and 4096")
+	}
+	if c.DeliveryMaxCircuitDeferrals < 1 || c.DeliveryMaxCircuitDeferrals > 1000 {
+		return errors.New("BRONZE_DELIVERY_MAX_CIRCUIT_DEFERRALS must be between 1 and 1000")
+	}
+	if c.DeliveryDeferralMaxJitter < 0 || c.DeliveryDeferralMaxJitter > 5*time.Minute {
+		return errors.New("BRONZE_DELIVERY_DEFERRAL_MAX_JITTER must be between 0s and 5m")
 	}
 	if c.EncryptionKeyVersion <= 0 {
 		return errors.New("BRONZE_ENCRYPTION_KEY_VERSION must be positive")

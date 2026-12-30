@@ -82,28 +82,35 @@ func TestLoadFromLookup(t *testing.T) {
 	t.Parallel()
 
 	env := map[string]string{
-		"BRONZE_HTTP_ADDR":                "127.0.0.1:9090",
-		"BRONZE_LOG_LEVEL":                "DEBUG",
-		"BRONZE_LOG_FORMAT":               "TEXT",
-		"BRONZE_DATABASE_URL":             "postgres://bronze_app:dev@127.0.0.1:5432/bronze",
-		"BRONZE_DB_SIMPLE_PROTOCOL":       "true",
-		"BRONZE_DB_MAX_CONNS":             "30",
-		"BRONZE_DB_MIN_CONNS":             "5",
-		"BRONZE_RIVER_SCHEMA":             "river_custom",
-		"BRONZE_RIVER_POLL_ONLY":          "true",
-		"BRONZE_WORKER_MAX_WORKERS":       "26",
-		"BRONZE_WORKER_FETCH_COOLDOWN":    "15ms",
-		"BRONZE_WORKER_JOB_TIMEOUT":       "45s",
-		"BRONZE_WORKER_RESCUE_AFTER":      "3m",
-		"BRONZE_HTTP_READ_TIMEOUT":        "20s",
-		"BRONZE_MAX_INGEST_BODY_BYTES":    "2097152",
-		"BRONZE_MAX_CONCURRENT_INGEST":    "64",
-		"BRONZE_INGEST_TIMEOUT":           "4s",
-		"BRONZE_ENCRYPTION_KEY":           "synthetic_key_value",
-		"BRONZE_ENCRYPTION_KEY_VERSION":   "2",
-		"BRONZE_PREVIOUS_ENCRYPTION_KEYS": "1:synthetic_prev_key_value",
-		"BRONZE_SOURCE_CACHE_TTL":         "90s",
-		"BRONZE_SOURCE_REFRESH_COOLDOWN":  "10s",
+		"BRONZE_HTTP_ADDR":                      "127.0.0.1:9090",
+		"BRONZE_LOG_LEVEL":                      "DEBUG",
+		"BRONZE_LOG_FORMAT":                     "TEXT",
+		"BRONZE_DATABASE_URL":                   "postgres://bronze_app:dev@127.0.0.1:5432/bronze",
+		"BRONZE_DB_SIMPLE_PROTOCOL":             "true",
+		"BRONZE_DB_MAX_CONNS":                   "30",
+		"BRONZE_DB_MIN_CONNS":                   "5",
+		"BRONZE_RIVER_SCHEMA":                   "river_custom",
+		"BRONZE_RIVER_POLL_ONLY":                "true",
+		"BRONZE_WORKER_MAX_WORKERS":             "16",
+		"BRONZE_WORKER_DELIVERY_MAX_WORKERS":    "10",
+		"BRONZE_WORKER_FETCH_COOLDOWN":          "15ms",
+		"BRONZE_WORKER_JOB_TIMEOUT":             "45s",
+		"BRONZE_WORKER_RESCUE_AFTER":            "3m",
+		"BRONZE_HTTP_READ_TIMEOUT":              "20s",
+		"BRONZE_MAX_INGEST_BODY_BYTES":          "2097152",
+		"BRONZE_MAX_CONCURRENT_INGEST":          "64",
+		"BRONZE_INGEST_TIMEOUT":                 "4s",
+		"BRONZE_ENCRYPTION_KEY":                 "synthetic_key_value",
+		"BRONZE_ENCRYPTION_KEY_VERSION":         "2",
+		"BRONZE_PREVIOUS_ENCRYPTION_KEYS":       "1:synthetic_prev_key_value",
+		"BRONZE_SOURCE_CACHE_TTL":               "90s",
+		"BRONZE_SOURCE_REFRESH_COOLDOWN":        "10s",
+		"BRONZE_DELIVERY_BREAKER_STORE":         "Postgres",
+		"BRONZE_DELIVERY_BASE_BACKOFF":          "500ms",
+		"BRONZE_DELIVERY_MAX_BACKOFF":           "10m",
+		"BRONZE_DELIVERY_MAX_RESPONSE_BYTES":    "2048",
+		"BRONZE_DELIVERY_MAX_CIRCUIT_DEFERRALS": "25",
+		"BRONZE_DELIVERY_DEFERRAL_MAX_JITTER":   "45s",
 	}
 
 	cfg, err := Load(func(k string) (string, bool) {
@@ -129,8 +136,8 @@ func TestLoadFromLookup(t *testing.T) {
 	if cfg.RiverSchema != "river_custom" {
 		t.Errorf("RiverSchema = %q, want %q", cfg.RiverSchema, "river_custom")
 	}
-	if cfg.WorkerMaxWorkers != 26 || cfg.WorkerFetchCooldown != 15*time.Millisecond || cfg.WorkerJobTimeout != 45*time.Second || cfg.WorkerRescueAfter != 3*time.Minute {
-		t.Errorf("worker config = (%d, %v, %v, %v)", cfg.WorkerMaxWorkers, cfg.WorkerFetchCooldown, cfg.WorkerJobTimeout, cfg.WorkerRescueAfter)
+	if cfg.WorkerMaxWorkers != 16 || cfg.WorkerDeliveryMaxWorkers != 10 || cfg.WorkerFetchCooldown != 15*time.Millisecond || cfg.WorkerJobTimeout != 45*time.Second || cfg.WorkerRescueAfter != 3*time.Minute {
+		t.Errorf("worker config = (%d, %d, %v, %v, %v)", cfg.WorkerMaxWorkers, cfg.WorkerDeliveryMaxWorkers, cfg.WorkerFetchCooldown, cfg.WorkerJobTimeout, cfg.WorkerRescueAfter)
 	}
 	if cfg.ReadTimeout != 20*time.Second || cfg.MaxConcurrentIngest != 64 || cfg.IngestTimeout != 4*time.Second {
 		t.Errorf("ingest/http config = (%v, %d, %v)", cfg.ReadTimeout, cfg.MaxConcurrentIngest, cfg.IngestTimeout)
@@ -144,21 +151,72 @@ func TestLoadFromLookup(t *testing.T) {
 	if cfg.SourceCacheTTL != 90*time.Second || cfg.SourceRefreshCooldown != 10*time.Second {
 		t.Errorf("cache durations = (%v, %v), want (90s, 10s)", cfg.SourceCacheTTL, cfg.SourceRefreshCooldown)
 	}
+	if cfg.DeliveryBreakerStore != "postgres" || cfg.DeliveryBaseBackoff != 500*time.Millisecond || cfg.DeliveryMaxBackoff != 10*time.Minute || cfg.DeliveryMaxResponseBytes != 2048 {
+		t.Errorf("delivery config = (%q, %v, %v, %d)", cfg.DeliveryBreakerStore, cfg.DeliveryBaseBackoff, cfg.DeliveryMaxBackoff, cfg.DeliveryMaxResponseBytes)
+	}
+	if cfg.DeliveryMaxCircuitDeferrals != 25 || cfg.DeliveryDeferralMaxJitter != 45*time.Second {
+		t.Errorf("deferral config = (%d, %v), want (25, 45s)", cfg.DeliveryMaxCircuitDeferrals, cfg.DeliveryDeferralMaxJitter)
+	}
+}
+
+func TestLoadDeliveryDefaults(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := Load(func(string) (string, bool) { return "", false })
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.DeliveryBreakerStore != "memory" || cfg.DeliveryBaseBackoff != 2*time.Second || cfg.DeliveryMaxBackoff != 5*time.Minute || cfg.DeliveryMaxResponseBytes != 4096 {
+		t.Fatalf("delivery defaults = (%q, %v, %v, %d)", cfg.DeliveryBreakerStore, cfg.DeliveryBaseBackoff, cfg.DeliveryMaxBackoff, cfg.DeliveryMaxResponseBytes)
+	}
+	if cfg.DeliveryMaxCircuitDeferrals != 10 || cfg.DeliveryDeferralMaxJitter != 30*time.Second {
+		t.Fatalf("deferral defaults = (%d, %v), want (10, 30s)", cfg.DeliveryMaxCircuitDeferrals, cfg.DeliveryDeferralMaxJitter)
+	}
+}
+
+func TestLoadDeferralBounds(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		deferrals, jitter string
+		wantDeferrals     int
+		wantJitter        time.Duration
+	}{
+		{deferrals: "1", jitter: "0s", wantDeferrals: 1, wantJitter: 0},
+		{deferrals: "1000", jitter: "5m", wantDeferrals: 1000, wantJitter: 5 * time.Minute},
+	} {
+		env := map[string]string{"BRONZE_DELIVERY_MAX_CIRCUIT_DEFERRALS": tc.deferrals, "BRONZE_DELIVERY_DEFERRAL_MAX_JITTER": tc.jitter}
+		cfg, err := Load(func(k string) (string, bool) {
+			v, ok := env[k]
+			return v, ok
+		})
+		if err != nil {
+			t.Fatalf("Load(%v) error = %v", env, err)
+		}
+		if cfg.DeliveryMaxCircuitDeferrals != tc.wantDeferrals || cfg.DeliveryDeferralMaxJitter != tc.wantJitter {
+			t.Errorf("Load(%v) = (%d, %v)", env, cfg.DeliveryMaxCircuitDeferrals, cfg.DeliveryDeferralMaxJitter)
+		}
+	}
 }
 
 func TestLoadPoolSizing(t *testing.T) {
 	t.Parallel()
 
 	cases := []struct {
-		name        string
-		env         map[string]string
-		wantConns   int32
-		wantWorkers int
+		name         string
+		env          map[string]string
+		wantConns    int32
+		wantWorkers  int
+		wantDelivery int
 	}{
-		{name: "defaults", wantConns: 50, wantWorkers: 32},
-		{name: "default workers shrink to fit a small pool", env: map[string]string{"BRONZE_DB_MAX_CONNS": "20"}, wantConns: 20, wantWorkers: 16},
-		{name: "tiny pool keeps one worker", env: map[string]string{"BRONZE_DB_MAX_CONNS": "2"}, wantConns: 2, wantWorkers: 1},
-		{name: "explicit workers at the limit", env: map[string]string{"BRONZE_WORKER_MAX_WORKERS": "46"}, wantConns: 50, wantWorkers: 46},
+		{name: "defaults", wantConns: 50, wantWorkers: 24, wantDelivery: 20},
+		{name: "default workers shrink to fit a small pool", env: map[string]string{"BRONZE_DB_MAX_CONNS": "20"}, wantConns: 20, wantWorkers: 9, wantDelivery: 7},
+		{name: "smallest pool that fits both defaults", env: map[string]string{"BRONZE_DB_MAX_CONNS": "48"}, wantConns: 48, wantWorkers: 24, wantDelivery: 20},
+		{name: "tiny pool keeps one worker per queue", env: map[string]string{"BRONZE_DB_MAX_CONNS": "2"}, wantConns: 2, wantWorkers: 1, wantDelivery: 1},
+		{name: "five connections keep one worker per queue", env: map[string]string{"BRONZE_DB_MAX_CONNS": "5"}, wantConns: 5, wantWorkers: 1, wantDelivery: 1},
+		{name: "explicit workers shrink the delivery default", env: map[string]string{"BRONZE_WORKER_MAX_WORKERS": "32"}, wantConns: 50, wantWorkers: 32, wantDelivery: 14},
+		{name: "explicit delivery workers shrink the default queue", env: map[string]string{"BRONZE_WORKER_DELIVERY_MAX_WORKERS": "40"}, wantConns: 50, wantWorkers: 6, wantDelivery: 40},
+		{name: "explicit workers at the limit", env: map[string]string{"BRONZE_WORKER_MAX_WORKERS": "26", "BRONZE_WORKER_DELIVERY_MAX_WORKERS": "20"}, wantConns: 50, wantWorkers: 26, wantDelivery: 20},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -170,8 +228,9 @@ func TestLoadPoolSizing(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Load() error = %v", err)
 			}
-			if cfg.DBMaxConns != tc.wantConns || cfg.WorkerMaxWorkers != tc.wantWorkers {
-				t.Fatalf("(DBMaxConns, WorkerMaxWorkers) = (%d, %d), want (%d, %d)", cfg.DBMaxConns, cfg.WorkerMaxWorkers, tc.wantConns, tc.wantWorkers)
+			if cfg.DBMaxConns != tc.wantConns || cfg.WorkerMaxWorkers != tc.wantWorkers || cfg.WorkerDeliveryMaxWorkers != tc.wantDelivery {
+				t.Fatalf("(DBMaxConns, WorkerMaxWorkers, WorkerDeliveryMaxWorkers) = (%d, %d, %d), want (%d, %d, %d)",
+					cfg.DBMaxConns, cfg.WorkerMaxWorkers, cfg.WorkerDeliveryMaxWorkers, tc.wantConns, tc.wantWorkers, tc.wantDelivery)
 			}
 			if cfg.WorkerFetchCooldown != 5*time.Millisecond {
 				t.Fatalf("WorkerFetchCooldown = %v, want 5ms", cfg.WorkerFetchCooldown)
@@ -204,10 +263,27 @@ func TestLoadValidationErrors(t *testing.T) {
 		{name: "non-positive max concurrent ingest", env: map[string]string{"BRONZE_MAX_CONCURRENT_INGEST": "0"}},
 		{name: "non-positive ingest timeout", env: map[string]string{"BRONZE_INGEST_TIMEOUT": "0s"}},
 		{name: "non-positive worker max workers", env: map[string]string{"BRONZE_WORKER_MAX_WORKERS": "0"}},
-		{name: "worker max workers starves default pool", env: map[string]string{"BRONZE_WORKER_MAX_WORKERS": "47"}},
+		{name: "non-positive delivery workers", env: map[string]string{"BRONZE_WORKER_DELIVERY_MAX_WORKERS": "0"}},
+		{name: "worker max workers leaves no delivery worker", env: map[string]string{"BRONZE_WORKER_MAX_WORKERS": "46"}},
+		{name: "delivery workers leave no default worker", env: map[string]string{"BRONZE_WORKER_DELIVERY_MAX_WORKERS": "46"}},
+		{name: "both queues together starve default pool", env: map[string]string{"BRONZE_WORKER_MAX_WORKERS": "27", "BRONZE_WORKER_DELIVERY_MAX_WORKERS": "20"}},
+		{name: "worker counts that overflow when added", env: map[string]string{"BRONZE_WORKER_MAX_WORKERS": "9223372036854775807", "BRONZE_WORKER_DELIVERY_MAX_WORKERS": "9223372036854775807"}},
+		{name: "tiny pool rejects a second default worker", env: map[string]string{"BRONZE_DB_MAX_CONNS": "5", "BRONZE_WORKER_MAX_WORKERS": "2"}},
 		{name: "worker max workers starves configured pool", env: map[string]string{"BRONZE_DB_MAX_CONNS": "30", "BRONZE_WORKER_MAX_WORKERS": "27"}},
 		{name: "non-positive worker fetch cooldown", env: map[string]string{"BRONZE_WORKER_FETCH_COOLDOWN": "0s"}},
 		{name: "rescue after not greater than job timeout", env: map[string]string{"BRONZE_WORKER_JOB_TIMEOUT": "2m", "BRONZE_WORKER_RESCUE_AFTER": "2m"}},
+		{name: "unknown delivery breaker store", env: map[string]string{"BRONZE_DELIVERY_BREAKER_STORE": "redis"}},
+		{name: "non-positive delivery base backoff", env: map[string]string{"BRONZE_DELIVERY_BASE_BACKOFF": "0s"}},
+		{name: "malformed delivery base backoff", env: map[string]string{"BRONZE_DELIVERY_BASE_BACKOFF": "2"}},
+		{name: "delivery max backoff below base", env: map[string]string{"BRONZE_DELIVERY_BASE_BACKOFF": "10s", "BRONZE_DELIVERY_MAX_BACKOFF": "9s"}},
+		{name: "delivery response cap too small", env: map[string]string{"BRONZE_DELIVERY_MAX_RESPONSE_BYTES": "255"}},
+		{name: "delivery response cap too large", env: map[string]string{"BRONZE_DELIVERY_MAX_RESPONSE_BYTES": "4097"}},
+		{name: "zero circuit deferrals", env: map[string]string{"BRONZE_DELIVERY_MAX_CIRCUIT_DEFERRALS": "0"}},
+		{name: "too many circuit deferrals", env: map[string]string{"BRONZE_DELIVERY_MAX_CIRCUIT_DEFERRALS": "1001"}},
+		{name: "malformed circuit deferrals", env: map[string]string{"BRONZE_DELIVERY_MAX_CIRCUIT_DEFERRALS": "ten"}},
+		{name: "negative deferral jitter", env: map[string]string{"BRONZE_DELIVERY_DEFERRAL_MAX_JITTER": "-1s"}},
+		{name: "deferral jitter too large", env: map[string]string{"BRONZE_DELIVERY_DEFERRAL_MAX_JITTER": "5m1s"}},
+		{name: "malformed deferral jitter", env: map[string]string{"BRONZE_DELIVERY_DEFERRAL_MAX_JITTER": "30"}},
 	}
 
 	for _, tc := range cases {

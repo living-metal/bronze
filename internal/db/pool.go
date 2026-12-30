@@ -230,6 +230,53 @@ SELECT
     ELSE false
   END AS can_use_transactions,
   CASE
+    WHEN to_regclass('public.routes') IS NOT NULL
+    THEN has_table_privilege(current_user, 'public.routes', 'SELECT')
+      AND has_table_privilege(current_user, 'public.routes', 'INSERT')
+      AND has_table_privilege(current_user, 'public.routes', 'UPDATE')
+    ELSE false
+  END AS can_use_routes,
+  CASE
+    WHEN to_regclass('public.route_revisions') IS NOT NULL
+    THEN has_table_privilege(current_user, 'public.route_revisions', 'SELECT')
+      AND has_table_privilege(current_user, 'public.route_revisions', 'INSERT')
+    ELSE false
+  END AS can_use_route_revisions,
+  CASE
+    WHEN to_regclass('public.deliveries') IS NOT NULL
+    THEN has_table_privilege(current_user, 'public.deliveries', 'SELECT')
+      AND has_table_privilege(current_user, 'public.deliveries', 'INSERT')
+      AND has_table_privilege(current_user, 'public.deliveries', 'UPDATE')
+    ELSE false
+  END AS can_use_deliveries,
+  CASE
+    WHEN to_regclass('public.delivery_attempts') IS NOT NULL
+    THEN has_table_privilege(current_user, 'public.delivery_attempts', 'SELECT')
+      AND has_table_privilege(current_user, 'public.delivery_attempts', 'INSERT')
+    ELSE false
+  END AS can_use_delivery_attempts,
+  CASE
+    WHEN to_regclass('public.dlq_entries') IS NOT NULL
+    THEN has_table_privilege(current_user, 'public.dlq_entries', 'SELECT')
+      AND has_table_privilege(current_user, 'public.dlq_entries', 'INSERT')
+      AND has_table_privilege(current_user, 'public.dlq_entries', 'UPDATE')
+    ELSE false
+  END AS can_use_dlq_entries,
+  CASE
+    WHEN to_regclass('public.route_breaker_state') IS NOT NULL
+    THEN has_table_privilege(current_user, 'public.route_breaker_state', 'SELECT')
+      AND has_table_privilege(current_user, 'public.route_breaker_state', 'INSERT')
+      AND has_table_privilege(current_user, 'public.route_breaker_state', 'UPDATE')
+    ELSE false
+  END AS can_use_route_breaker_state,
+  CASE
+    WHEN to_regclass('public.route_breaker_leases') IS NOT NULL
+    THEN has_table_privilege(current_user, 'public.route_breaker_leases', 'SELECT')
+      AND has_table_privilege(current_user, 'public.route_breaker_leases', 'INSERT')
+      AND has_table_privilege(current_user, 'public.route_breaker_leases', 'DELETE')
+    ELSE false
+  END AS can_use_route_breaker_leases,
+  CASE
     WHEN to_regclass($1 || '.river_job') IS NOT NULL
     THEN has_table_privilege(current_user, $1 || '.river_job', 'SELECT')
       AND has_table_privilege(current_user, $1 || '.river_job', 'INSERT')
@@ -269,22 +316,29 @@ func VerifyRuntimeReadiness(ctx context.Context, q RowQuerier, riverSchema strin
 	}
 
 	var (
-		roleName              string
-		superUser             bool
-		bypassRLS             bool
-		canResolveSource      bool
-		canAuthAPIKey         bool
-		canLockTenant         bool
-		canUseRawEvents       bool
-		canUseDedup           bool
-		canUseSources         bool
-		canReadTenants        bool
-		canUseCanonicalEvents bool
-		canUseLedgerEntries   bool
-		canUseTransactions    bool
-		canUseRiverJob        bool
-		canUseRiverLeader     bool
-		canUseRiverSeq        bool
+		roleName                 string
+		superUser                bool
+		bypassRLS                bool
+		canResolveSource         bool
+		canAuthAPIKey            bool
+		canLockTenant            bool
+		canUseRawEvents          bool
+		canUseDedup              bool
+		canUseSources            bool
+		canReadTenants           bool
+		canUseCanonicalEvents    bool
+		canUseLedgerEntries      bool
+		canUseTransactions       bool
+		canUseRoutes             bool
+		canUseRouteRevisions     bool
+		canUseDeliveries         bool
+		canUseDeliveryAttempts   bool
+		canUseDLQEntries         bool
+		canUseRouteBreakerState  bool
+		canUseRouteBreakerLeases bool
+		canUseRiverJob           bool
+		canUseRiverLeader        bool
+		canUseRiverSeq           bool
 	)
 	if err := q.QueryRow(ctx, verifyRuntimeReadinessSQL, schema).Scan(
 		&roleName,
@@ -300,6 +354,13 @@ func VerifyRuntimeReadiness(ctx context.Context, q RowQuerier, riverSchema strin
 		&canUseCanonicalEvents,
 		&canUseLedgerEntries,
 		&canUseTransactions,
+		&canUseRoutes,
+		&canUseRouteRevisions,
+		&canUseDeliveries,
+		&canUseDeliveryAttempts,
+		&canUseDLQEntries,
+		&canUseRouteBreakerState,
+		&canUseRouteBreakerLeases,
 		&canUseRiverJob,
 		&canUseRiverLeader,
 		&canUseRiverSeq,
@@ -342,6 +403,27 @@ func VerifyRuntimeReadiness(ctx context.Context, q RowQuerier, riverSchema strin
 	}
 	if !canUseTransactions {
 		return errors.New("missing SELECT/INSERT/UPDATE privileges on public.transactions; run bronze migrate up")
+	}
+	if !canUseRoutes {
+		return errors.New("missing SELECT/INSERT/UPDATE privileges on public.routes; run bronze migrate up")
+	}
+	if !canUseRouteRevisions {
+		return errors.New("missing SELECT/INSERT privileges on public.route_revisions; run bronze migrate up")
+	}
+	if !canUseDeliveries {
+		return errors.New("missing SELECT/INSERT/UPDATE privileges on public.deliveries; run bronze migrate up")
+	}
+	if !canUseDeliveryAttempts {
+		return errors.New("missing SELECT/INSERT privileges on public.delivery_attempts; run bronze migrate up")
+	}
+	if !canUseDLQEntries {
+		return errors.New("missing SELECT/INSERT/UPDATE privileges on public.dlq_entries; run bronze migrate up")
+	}
+	if !canUseRouteBreakerState {
+		return errors.New("missing SELECT/INSERT/UPDATE privileges on public.route_breaker_state; run bronze migrate up")
+	}
+	if !canUseRouteBreakerLeases {
+		return errors.New("missing SELECT/INSERT/DELETE privileges on public.route_breaker_leases; run bronze migrate up")
 	}
 	if !canUseRiverJob {
 		return fmt.Errorf("missing SELECT/INSERT/UPDATE/DELETE privileges on %s.river_job; run bronze migrate up", schema)

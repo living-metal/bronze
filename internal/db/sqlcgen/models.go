@@ -45,6 +45,71 @@ type CanonicalEvent struct {
 	CreatedAt         time.Time       `json:"created_at"`
 }
 
+type Delivery struct {
+	ID                   uuid.UUID  `json:"id"`
+	TenantID             uuid.UUID  `json:"tenant_id"`
+	Environment          string     `json:"environment"`
+	RouteID              uuid.UUID  `json:"route_id"`
+	RouteRevision        int32      `json:"route_revision"`
+	CanonicalEventID     uuid.UUID  `json:"canonical_event_id"`
+	RawEventID           uuid.UUID  `json:"raw_event_id"`
+	RawEventCreatedAt    time.Time  `json:"raw_event_created_at"`
+	IdempotencyKey       string     `json:"idempotency_key"`
+	Status               string     `json:"status"`
+	AttemptCount         int32      `json:"attempt_count"`
+	MaxAttempts          int32      `json:"max_attempts"`
+	CircuitDeferralCount int32      `json:"circuit_deferral_count"`
+	HasUncertainAttempt  bool       `json:"has_uncertain_attempt"`
+	NextAttemptAt        *time.Time `json:"next_attempt_at"`
+	LastAttemptAt        *time.Time `json:"last_attempt_at"`
+	DeliveredAt          *time.Time `json:"delivered_at"`
+	LastStatusCode       *int32     `json:"last_status_code"`
+	LastError            string     `json:"last_error"`
+	ParentDeliveryID     *uuid.UUID `json:"parent_delivery_id"`
+	ReplayBatchID        *uuid.UUID `json:"replay_batch_id"`
+	ReplayActor          string     `json:"replay_actor"`
+	ReplayReason         string     `json:"replay_reason"`
+	CreatedAt            time.Time  `json:"created_at"`
+	UpdatedAt            time.Time  `json:"updated_at"`
+}
+
+type DeliveryAttempt struct {
+	ID              uuid.UUID `json:"id"`
+	TenantID        uuid.UUID `json:"tenant_id"`
+	Environment     string    `json:"environment"`
+	DeliveryID      uuid.UUID `json:"delivery_id"`
+	RouteID         uuid.UUID `json:"route_id"`
+	RouteRevision   int32     `json:"route_revision"`
+	AttemptNumber   int32     `json:"attempt_number"`
+	Outcome         string    `json:"outcome"`
+	HttpStatus      *int32    `json:"http_status"`
+	ResponseSnippet string    `json:"response_snippet"`
+	ErrorMessage    string    `json:"error_message"`
+	DurationMs      int32     `json:"duration_ms"`
+	StartedAt       time.Time `json:"started_at"`
+	CompletedAt     time.Time `json:"completed_at"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+type DlqEntry struct {
+	ID               uuid.UUID  `json:"id"`
+	TenantID         uuid.UUID  `json:"tenant_id"`
+	Environment      string     `json:"environment"`
+	DeliveryID       uuid.UUID  `json:"delivery_id"`
+	RouteID          uuid.UUID  `json:"route_id"`
+	CanonicalEventID uuid.UUID  `json:"canonical_event_id"`
+	Status           string     `json:"status"`
+	FailureReason    string     `json:"failure_reason"`
+	LastHttpStatus   *int32     `json:"last_http_status"`
+	AttemptCount     int32      `json:"attempt_count"`
+	ReplayedCount    int32      `json:"replayed_count"`
+	LastReplayedAt   *time.Time `json:"last_replayed_at"`
+	LastReplayedBy   string     `json:"last_replayed_by"`
+	LastReplayReason string     `json:"last_replay_reason"`
+	CreatedAt        time.Time  `json:"created_at"`
+	UpdatedAt        time.Time  `json:"updated_at"`
+}
+
 type LedgerEntry struct {
 	ID               uuid.UUID       `json:"id"`
 	TenantID         uuid.UUID       `json:"tenant_id"`
@@ -102,6 +167,71 @@ type RawEventsDefault struct {
 	PayloadSha256     []byte          `json:"payload_sha256"`
 	ContentType       string          `json:"content_type"`
 	RequestID         string          `json:"request_id"`
+}
+
+type Route struct {
+	ID                        uuid.UUID       `json:"id"`
+	TenantID                  uuid.UUID       `json:"tenant_id"`
+	Environment               string          `json:"environment"`
+	Name                      string          `json:"name"`
+	Status                    string          `json:"status"`
+	DestinationUrl            string          `json:"destination_url"`
+	PayloadMode               string          `json:"payload_mode"`
+	Filter                    json.RawMessage `json:"filter"`
+	SigningSecretCiphertext   []byte          `json:"signing_secret_ciphertext"`
+	KeyVersion                int32           `json:"key_version"`
+	SecondarySecretCiphertext []byte          `json:"secondary_secret_ciphertext"`
+	SecondaryKeyVersion       *int32          `json:"secondary_key_version"`
+	SecretRotatedAt           *time.Time      `json:"secret_rotated_at"`
+	MaxAttempts               int32           `json:"max_attempts"`
+	TimeoutMs                 int32           `json:"timeout_ms"`
+	MaxConcurrency            int32           `json:"max_concurrency"`
+	RateLimitPerSec           int32           `json:"rate_limit_per_sec"`
+	BreakerFailureThreshold   int32           `json:"breaker_failure_threshold"`
+	BreakerCooldownSeconds    int32           `json:"breaker_cooldown_seconds"`
+	CurrentRevision           int32           `json:"current_revision"`
+	CreatedAt                 time.Time       `json:"created_at"`
+	UpdatedAt                 time.Time       `json:"updated_at"`
+}
+
+type RouteBreakerLease struct {
+	LeaseToken  uuid.UUID `json:"lease_token"`
+	TenantID    uuid.UUID `json:"tenant_id"`
+	Environment string    `json:"environment"`
+	RouteID     uuid.UUID `json:"route_id"`
+	IsProbe     bool      `json:"is_probe"`
+	ExpiresAt   time.Time `json:"expires_at"`
+	CreatedAt   time.Time `json:"created_at"`
+}
+
+type RouteBreakerState struct {
+	TenantID            uuid.UUID  `json:"tenant_id"`
+	Environment         string     `json:"environment"`
+	RouteID             uuid.UUID  `json:"route_id"`
+	State               string     `json:"state"`
+	ConsecutiveFailures int32      `json:"consecutive_failures"`
+	CooldownUntil       *time.Time `json:"cooldown_until"`
+	WindowStartedAt     time.Time  `json:"window_started_at"`
+	WindowCount         int32      `json:"window_count"`
+	UpdatedAt           time.Time  `json:"updated_at"`
+}
+
+type RouteRevision struct {
+	ID                      uuid.UUID       `json:"id"`
+	TenantID                uuid.UUID       `json:"tenant_id"`
+	Environment             string          `json:"environment"`
+	RouteID                 uuid.UUID       `json:"route_id"`
+	Revision                int32           `json:"revision"`
+	DestinationUrl          string          `json:"destination_url"`
+	PayloadMode             string          `json:"payload_mode"`
+	Filter                  json.RawMessage `json:"filter"`
+	MaxAttempts             int32           `json:"max_attempts"`
+	TimeoutMs               int32           `json:"timeout_ms"`
+	MaxConcurrency          int32           `json:"max_concurrency"`
+	RateLimitPerSec         int32           `json:"rate_limit_per_sec"`
+	BreakerFailureThreshold int32           `json:"breaker_failure_threshold"`
+	BreakerCooldownSeconds  int32           `json:"breaker_cooldown_seconds"`
+	CreatedAt               time.Time       `json:"created_at"`
 }
 
 type Source struct {
