@@ -19,9 +19,12 @@ const (
 	// DefaultSchema is the isolated Postgres schema used by River tables.
 	DefaultSchema = "river"
 	// DefaultQueueMaxWorkers is the baseline concurrency for the default worker queue.
-	// With DefaultFetchCooldown (5 ms), fetching caps one worker process at 6,400 jobs/s;
+	// With DefaultFetchCooldown (5 ms), fetching caps this queue at 4,800 jobs/s per process;
 	// job duration and the database pool usually set a lower limit.
-	DefaultQueueMaxWorkers = 32
+	DefaultQueueMaxWorkers = 24
+	// DefaultDeliveryQueueMaxWorkers is the baseline concurrency for QueueDelivery. Both queues
+	// share one database pool, so their sum must leave connections free for River itself.
+	DefaultDeliveryQueueMaxWorkers = 20
 	// DefaultFetchCooldown caps minimum spacing between River job fetches so one worker
 	// process is not artificially bottlenecked at River's 100 ms default.
 	DefaultFetchCooldown = 5 * time.Millisecond
@@ -59,12 +62,28 @@ func (NoopWorker) Work(_ context.Context, _ *river.Job[NoopJobArgs]) error {
 // NormalizeRawEventWorker is registered only when normalizeHandler is non-nil so
 // production workers never acknowledge unimplemented normalization jobs as completed.
 func NewWorkers(logger *slog.Logger, normalizeHandler func(ctx context.Context, args NormalizeRawEventArgs) error) *river.Workers {
+	return NewWorkersWithDelivery(logger, normalizeHandler, nil)
+}
+
+// NewWorkersWithDelivery is NewWorkers plus ExecuteDeliveryWorker, which is likewise
+// registered only when deliveryHandler is non-nil.
+func NewWorkersWithDelivery(
+	logger *slog.Logger,
+	normalizeHandler func(ctx context.Context, args NormalizeRawEventArgs) error,
+	deliveryHandler func(ctx context.Context, args ExecuteDeliveryArgs) error,
+) *river.Workers {
 	workers := river.NewWorkers()
 	river.AddWorker(workers, NoopWorker{})
 	if normalizeHandler != nil {
 		river.AddWorker(workers, NormalizeRawEventWorker{
 			Logger:  logger,
 			Handler: normalizeHandler,
+		})
+	}
+	if deliveryHandler != nil {
+		river.AddWorker(workers, ExecuteDeliveryWorker{
+			Logger:  logger,
+			Handler: deliveryHandler,
 		})
 	}
 	return workers
@@ -101,6 +120,7 @@ func NewWorkerConfig(workers *river.Workers, cfg Config) *river.Config {
 	if len(queues) == 0 {
 		queues = map[string]river.QueueConfig{
 			river.QueueDefault: {MaxWorkers: DefaultQueueMaxWorkers},
+			QueueDelivery:      {MaxWorkers: DefaultDeliveryQueueMaxWorkers},
 		}
 	}
 

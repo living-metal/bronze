@@ -14,15 +14,17 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/living-metal/bronze/internal/config"
+	"github.com/living-metal/bronze/internal/delivery"
 	"github.com/living-metal/bronze/internal/ledger"
 	"github.com/living-metal/bronze/internal/logging"
+	"github.com/living-metal/bronze/internal/routing"
 )
 
 const (
 	// APITitle is the OpenAPI 3.1 document title.
 	APITitle = "Bronze API"
 	// APIVersion is the stable OpenAPI specification version.
-	APIVersion = "0.2.0"
+	APIVersion = "0.3.0"
 )
 
 // ReadinessChecker verifies whether required runtime dependencies (PostgreSQL schema,
@@ -46,6 +48,9 @@ type Options struct {
 	Ingester            Ingester
 	Authenticator       KeyAuthenticator
 	Ledger              ledger.QueryStore
+	Routes              routing.Service
+	Deliveries          delivery.QueryStore
+	Replay              delivery.ReplayService
 	MaxIngestBodyBytes  int64
 	MaxConcurrentIngest int
 	IngestTimeout       time.Duration
@@ -95,6 +100,7 @@ func New(opts Options) *Server {
 	s.registerSystemRoutes(opts.Readiness)
 	s.registerIngestRoute(opts.Ingester, opts.MaxIngestBodyBytes, opts.MaxConcurrentIngest, opts.IngestTimeout)
 	s.registerLedgerRoutes(opts.Ledger)
+	s.registerDeliveryRoutes(opts.Routes, opts.Deliveries, opts.Replay)
 
 	return s
 }

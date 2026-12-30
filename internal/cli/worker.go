@@ -14,7 +14,9 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/living-metal/bronze/internal/buildinfo"
+	"github.com/living-metal/bronze/internal/crypto"
 	"github.com/living-metal/bronze/internal/db"
+	"github.com/living-metal/bronze/internal/delivery"
 	"github.com/living-metal/bronze/internal/ingest"
 	"github.com/living-metal/bronze/internal/ledger"
 	"github.com/living-metal/bronze/internal/queue"
@@ -24,6 +26,16 @@ const (
 	hardStopGraceTimeout    = 5 * time.Second
 	minWorkerShutdownBudget = 100 * time.Millisecond
 )
+
+// computeDeliverySlotCaps caps one route at half of the delivery worker slots and one tenant
+// across all its routes at three-quarters. Leaving the tenant cap above the route cap keeps one
+// slow route from starving its tenant's healthy routes while still reserving slots for other
+// tenants.
+func computeDeliverySlotCaps(deliveryMaxWorkers int) (perRoute, perTenant int) {
+	perRoute = max(1, deliveryMaxWorkers/2)
+	perTenant = max(perRoute, deliveryMaxWorkers*3/4)
+	return perRoute, perTenant
+}
 
 func computeWorkerShutdownBudgets(total time.Duration) (softTimeout, hardBudget time.Duration) {
 	if total <= 0 {
@@ -85,14 +97,73 @@ func newWorkerCmd(rootOpts *rootOptions) *cobra.Command {
 				return fmt.Errorf("init adapter registry: %w", err)
 			}
 
-			normalizer, err := ledger.NewNormalizer(pool, registry)
+			riverInsertClient, err := queue.NewInsertOnlyClient(pool, queue.Config{
+				Schema: cfg.RiverSchema,
+				Logger: logger,
+			})
+			if err != nil {
+				return fmt.Errorf("init river insert client: %w", err)
+			}
+
+			planner, err := delivery.NewPlanner(riverInsertClient)
+			if err != nil {
+				return fmt.Errorf("init delivery planner: %w", err)
+			}
+
+			normalizer, err := ledger.NewNormalizer(pool, registry, ledger.WithDeliveryPlanner(planner))
 			if err != nil {
 				return fmt.Errorf("init ledger normalizer: %w", err)
 			}
 
+			queues := map[string]river.QueueConfig{
+				river.QueueDefault: {MaxWorkers: cfg.WorkerMaxWorkers},
+			}
+
+			// A nil handler leaves delivery jobs queued for a worker that has the key.
+			var deliveryHandler func(context.Context, queue.ExecuteDeliveryArgs) error
+			if !cfg.EncryptionKey.IsEmpty() {
+				keyring, krErr := crypto.NewKeyringFromConfig(
+					cfg.EncryptionKeyVersion,
+					cfg.EncryptionKey.Value(),
+					cfg.PreviousEncryptionKeys.Value(),
+				)
+				if krErr != nil {
+					return fmt.Errorf("init encryption keyring: %w", krErr)
+				}
+
+				var breaker delivery.BreakerStore = delivery.NewMemoryBreakerStore()
+				if cfg.DeliveryBreakerStore == "postgres" {
+					breaker, err = delivery.NewPostgresBreakerStore(pool, 0)
+					if err != nil {
+						return fmt.Errorf("init delivery breaker store: %w", err)
+					}
+				}
+
+				perRouteCap, perTenantCap := computeDeliverySlotCaps(cfg.WorkerDeliveryMaxWorkers)
+				deliveryWorker, dwErr := delivery.NewWorker(pool, keyring, delivery.WorkerOptions{
+					Breaker:             breaker,
+					BaseBackoff:         cfg.DeliveryBaseBackoff,
+					MaxBackoff:          cfg.DeliveryMaxBackoff,
+					MaxResponseBytes:    cfg.DeliveryMaxResponseBytes,
+					MaxCircuitDeferrals: cfg.DeliveryMaxCircuitDeferrals,
+					DeferralMaxJitter:   cfg.DeliveryDeferralMaxJitter,
+					// WorkerOptions reads a zero jitter as unset, but an explicit 0s means none.
+					DisableDeferralJitter:   cfg.DeliveryDeferralMaxJitter == 0,
+					PerRouteConcurrencyCap:  perRouteCap,
+					PerTenantConcurrencyCap: perTenantCap,
+				})
+				if dwErr != nil {
+					return fmt.Errorf("init delivery worker: %w", dwErr)
+				}
+				deliveryHandler = deliveryWorker.ExecuteDelivery
+				queues[queue.QueueDelivery] = river.QueueConfig{MaxWorkers: cfg.WorkerDeliveryMaxWorkers}
+			} else {
+				logger.Warn("BRONZE_ENCRYPTION_KEY is unset; this worker normalizes events but leaves planned deliveries queued")
+			}
+
 			softStopTimeout, hardBudget := computeWorkerShutdownBudgets(cfg.ShutdownTimeout)
 
-			workers := queue.NewWorkers(logger, normalizer.NormalizeRawEvent)
+			workers := queue.NewWorkersWithDelivery(logger, normalizer.NormalizeRawEvent, deliveryHandler)
 
 			client, err := queue.NewWorkerClient(pool, workers, queue.Config{
 				Schema:               cfg.RiverSchema,
@@ -102,9 +173,7 @@ func newWorkerCmd(rootOpts *rootOptions) *cobra.Command {
 				JobTimeout:           cfg.WorkerJobTimeout,
 				RescueStuckJobsAfter: cfg.WorkerRescueAfter,
 				SoftStopTimeout:      softStopTimeout,
-				Queues: map[string]river.QueueConfig{
-					river.QueueDefault: {MaxWorkers: cfg.WorkerMaxWorkers},
-				},
+				Queues:               queues,
 			})
 			if err != nil {
 				return fmt.Errorf("init river worker client: %w", err)
@@ -115,7 +184,10 @@ func newWorkerCmd(rootOpts *rootOptions) *cobra.Command {
 				slog.String("river_schema", cfg.RiverSchema),
 				slog.Bool("poll_only", cfg.RiverPollOnly),
 				slog.Int("max_workers", cfg.WorkerMaxWorkers),
+				slog.Int("delivery_max_workers", queues[queue.QueueDelivery].MaxWorkers),
 				slog.Duration("fetch_cooldown", cfg.WorkerFetchCooldown),
+				slog.Bool("delivery_enabled", deliveryHandler != nil),
+				slog.String("delivery_breaker_store", cfg.DeliveryBreakerStore),
 			)
 
 			if err := client.Start(parentCtx); err != nil {
