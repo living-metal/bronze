@@ -199,6 +199,48 @@ func TestLoadDeferralBounds(t *testing.T) {
 	}
 }
 
+func TestLoadTenantRateLimits(t *testing.T) {
+	t.Parallel()
+
+	const apiKey, ingestKey = "BRONZE_TENANT_API_RATE_LIMIT", "BRONZE_TENANT_INGEST_RATE_LIMIT"
+	for _, tc := range []struct {
+		name                string
+		env                 map[string]string
+		wantAPI, wantIngest int
+		wantErr             string
+	}{
+		{name: "defaults", wantAPI: 50, wantIngest: 0},
+		{name: "lowest", env: map[string]string{apiKey: "1", ingestKey: "0"}, wantAPI: 1, wantIngest: 0},
+		{name: "highest", env: map[string]string{apiKey: "1000000", ingestKey: "1000000"}, wantAPI: 1000000, wantIngest: 1000000},
+		{name: "API zero", env: map[string]string{apiKey: "0"}, wantErr: apiKey},
+		{name: "API negative", env: map[string]string{apiKey: "-1"}, wantErr: apiKey},
+		{name: "API too high", env: map[string]string{apiKey: "1000001"}, wantErr: apiKey},
+		{name: "ingest negative", env: map[string]string{ingestKey: "-1"}, wantErr: ingestKey},
+		{name: "ingest too high", env: map[string]string{ingestKey: "1000001"}, wantErr: ingestKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cfg, err := Load(func(k string) (string, bool) {
+				v, ok := tc.env[k]
+				return v, ok
+			})
+			if tc.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+					t.Fatalf("Load() error = %v, want one naming %s", err, tc.wantErr)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Load() error = %v", err)
+			}
+			if cfg.TenantAPIRateLimit != tc.wantAPI || cfg.TenantIngestRateLimit != tc.wantIngest {
+				t.Fatalf("(TenantAPIRateLimit, TenantIngestRateLimit) = (%d, %d), want (%d, %d)",
+					cfg.TenantAPIRateLimit, cfg.TenantIngestRateLimit, tc.wantAPI, tc.wantIngest)
+			}
+		})
+	}
+}
+
 func TestLoadPoolSizing(t *testing.T) {
 	t.Parallel()
 

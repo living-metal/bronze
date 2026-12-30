@@ -210,6 +210,7 @@ func (s *Server) registerRouteOperations(routes routing.Service) {
 		Path:        "/v1/routes",
 		Summary:     "Create a delivery route",
 		Description: "Creates an active route with its first immutable revision. The response is the only one that ever contains this `signing_secret`. Store it now: it cannot be retrieved again, only rotated. " +
+			"Creating a route with `payload_mode: raw` needs a key with the `payload` scope as well as `admin`. " +
 			"The entry-level filter criteria (`currencies`, `directions`, `statuses`, `min_amount_minor` and `max_amount_minor`) must all match on a single ledger entry, and amount bounds require exactly one currency.",
 		Tags:          []string{"routes"},
 		DefaultStatus: http.StatusCreated,
@@ -226,6 +227,7 @@ func (s *Server) registerRouteOperations(routes routing.Service) {
 			RateLimitPerSec:         body.RateLimitPerSec,
 			BreakerFailureThreshold: body.BreakerFailureThreshold,
 			BreakerCooldownSeconds:  body.BreakerCooldownSeconds,
+			AllowRawPayload:         authed.HasScope(db.ScopePayload),
 		})
 		if err != nil {
 			return nil, err
@@ -278,6 +280,8 @@ func (s *Server) registerRouteOperations(routes routing.Service) {
 		Path:        "/v1/routes/{id}",
 		Summary:     "Update a delivery route",
 		Description: "Changes the given settings and records the result as a new immutable revision. Deliveries already planned keep the revision they were planned under. Replaying one of them afterwards needs `allow_revision_upgrade`. " +
+			"Switching a route to `payload_mode: raw` or changing the destination of a raw route needs a key with the `payload` scope as well as `admin`. " +
+			"When you switch a route to raw, send `destination_url` in the same request, because a switch alone approves whatever destination the route already has. " +
 			"The entry-level filter criteria (`currencies`, `directions`, `statuses`, `min_amount_minor` and `max_amount_minor`) must all match on a single ledger entry, and amount bounds require exactly one currency.",
 		Tags:   []string{"routes"},
 		Errors: []int{http.StatusNotFound},
@@ -297,6 +301,7 @@ func (s *Server) registerRouteOperations(routes routing.Service) {
 			RateLimitPerSec:         body.RateLimitPerSec,
 			BreakerFailureThreshold: body.BreakerFailureThreshold,
 			BreakerCooldownSeconds:  body.BreakerCooldownSeconds,
+			AllowRawPayload:         authed.HasScope(db.ScopePayload),
 		})
 		if err != nil {
 			return nil, err
@@ -523,7 +528,7 @@ func registerTenantOperation[I, O any](s *Server, op huma.Operation, configured 
 ) {
 	op.Security = []map[string][]string{{bearerSecuritySchemeName: {}}}
 	op.Errors = append(op.Errors, http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden,
-		http.StatusUnprocessableEntity, http.StatusInternalServerError, http.StatusServiceUnavailable)
+		http.StatusUnprocessableEntity, http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable)
 
 	huma.Register(s.Huma, op, func(ctx context.Context, input *I) (*O, error) {
 		authed, ok := AuthenticatedAPIKeyFromContext(ctx)
@@ -552,12 +557,14 @@ func deliveryProblem(ctx context.Context, operationID string, err error) error {
 		return huma.Error404NotFound("delivery not found")
 	case errors.Is(err, delivery.ErrDLQEntryNotFound):
 		return huma.Error404NotFound("dlq entry not found")
+	case errors.Is(err, routing.ErrPayloadScopeRequired):
+		return huma.Error403Forbidden(routing.ErrPayloadScopeRequired.Error())
 	case errors.Is(err, ledger.ErrInvalidCursor):
 		return huma.Error400BadRequest("invalid pagination cursor")
 	case errors.Is(err, routing.ErrInvalidRoute), errors.Is(err, routing.ErrInvalidFilter), errors.Is(err, delivery.ErrInvalidReplay):
 		return huma.Error400BadRequest(err.Error()) // these name the rejected field
 	}
-	logging.FromContext(ctx).ErrorContext(ctx, "delivery api operation failed",
+	logging.FromContext(ctx).ErrorContext(ctx, "api operation failed",
 		slog.String("operation", operationID), slog.String("error", err.Error()))
 	return huma.Error500InternalServerError("failed to " + strings.ReplaceAll(operationID, "-", " "))
 }

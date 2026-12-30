@@ -21,6 +21,7 @@ import (
 	"github.com/living-metal/bronze/internal/db/sqlcgen"
 	"github.com/living-metal/bronze/internal/logging"
 	"github.com/living-metal/bronze/internal/queue"
+	"github.com/living-metal/bronze/internal/ratelimit"
 )
 
 var (
@@ -41,6 +42,13 @@ var (
 	// webhooks are never rejected with a permanent 401.
 	ErrSourceRefreshFailed = errors.New("webhook source secret refresh unavailable")
 )
+
+// RateLimitError reports that a tenant is over its webhook limit.
+type RateLimitError struct{ RetryAfter time.Duration }
+
+func (e *RateLimitError) Error() string {
+	return fmt.Sprintf("tenant webhook rate limit exceeded; retry after %s", e.RetryAfter)
+}
 
 // JobInserter is the minimal transactional River enqueue interface satisfied by *river.Client[pgx.Tx].
 type JobInserter interface {
@@ -249,6 +257,7 @@ type Service struct {
 	cache    *SourceCache
 	store    Store
 	registry *adapter.Registry
+	limiter  *ratelimit.TenantLimiter
 	now      func() time.Time
 }
 
@@ -303,6 +312,11 @@ func (s *Service) StartCachePruner(ctx context.Context, interval time.Duration) 
 	return s.cache.StartBackgroundPruner(ctx, interval)
 }
 
+// SetTenantLimiter limits signed webhooks per tenant and environment. Call it before serving. Nil means no limit.
+func (s *Service) SetTenantLimiter(l *ratelimit.TenantLimiter) {
+	s.limiter = l
+}
+
 // Ingest verifies and atomically persists a raw webhook delivery.
 func (s *Service) Ingest(ctx context.Context, sourceID uuid.UUID, headers http.Header, rawBody []byte) (Result, error) {
 	if sourceID == uuid.Nil {
@@ -344,10 +358,21 @@ func (s *Service) Ingest(ctx context.Context, sourceID uuid.UUID, headers http.H
 		if cached.Context.Status == "paused" {
 			return Result{}, ErrSourcePaused
 		}
+		fromCache = false
 		verifyErr = s.verifyAgainstSource(ctx, cached, headers, rawBody, now)
+	}
+	if errors.Is(verifyErr, ErrTimestampExpired) && fromCache {
+		// The signature is valid, but the cached replay window may be out of date.
+		cached, verifyErr = s.reloadAndVerify(ctx, cached, headers, rawBody)
+		fromCache = false
 	}
 	if verifyErr != nil {
 		return Result{}, verifyErr
+	}
+
+	// Checked after the signature, so forged webhooks cannot use up a tenant's limit.
+	if retryAfter, ok := s.limiter.Allow(cached.Context.TenantContext(), s.now()); !ok {
+		return Result{}, &RateLimitError{RetryAfter: retryAfter}
 	}
 
 	scrubbedHeaders, err := ScrubHeaders(headers)
@@ -361,7 +386,15 @@ func (s *Service) Ingest(ctx context.Context, sourceID uuid.UUID, headers http.H
 	for attempt := range 2 {
 		meta, metaErr := s.extractMetadata(ctx, cached, headers, rawBody)
 		if metaErr != nil {
-			return Result{}, metaErr
+			if !fromCache {
+				return Result{}, metaErr
+			}
+			// The cached mapping may be out of date.
+			if cached, err = s.reloadAndVerify(ctx, cached, headers, rawBody); err != nil {
+				return Result{}, err
+			}
+			fromCache = false
+			continue
 		}
 
 		persisted, persistErr := s.store.PersistWebhook(ctx, PersistParams{
@@ -406,17 +439,10 @@ func (s *Service) Ingest(ctx context.Context, sourceID uuid.UUID, headers http.H
 		}
 
 		if errors.Is(persistErr, ErrStaleSourceRevision) && attempt == 0 {
-			refreshed, refreshErr := s.cache.ForceRefresh(ctx, sourceID, cached.Generation)
-			if refreshErr != nil {
-				return Result{}, refreshErr
+			if cached, err = s.reloadAndVerify(ctx, cached, headers, rawBody); err != nil {
+				return Result{}, err
 			}
-			cached = refreshed
-			if cached.Context.Status == "paused" {
-				return Result{}, ErrSourcePaused
-			}
-			if reVerifyErr := s.verifyAgainstSource(ctx, cached, headers, rawBody, s.now()); reVerifyErr != nil {
-				return Result{}, reVerifyErr
-			}
+			fromCache = false
 			continue
 		}
 
@@ -424,6 +450,19 @@ func (s *Service) Ingest(ctx context.Context, sourceID uuid.UUID, headers http.H
 	}
 
 	return Result{}, ErrStaleSourceRevision
+}
+
+// reloadAndVerify checks a webhook again with the source's current settings. Call it only after its signature
+// matched, because ForceRefresh has no cooldown.
+func (s *Service) reloadAndVerify(ctx context.Context, stale CachedSource, headers http.Header, rawBody []byte) (CachedSource, error) {
+	current, err := s.cache.ForceRefresh(ctx, stale.Context.SourceID, stale.Generation)
+	if err != nil {
+		return CachedSource{}, err
+	}
+	if current.Context.Status == "paused" {
+		return CachedSource{}, ErrSourcePaused
+	}
+	return current, s.verifyAgainstSource(ctx, current, headers, rawBody, s.now())
 }
 
 func (s *Service) verifyAgainstSource(ctx context.Context, cached CachedSource, headers http.Header, rawBody []byte, now time.Time) error {

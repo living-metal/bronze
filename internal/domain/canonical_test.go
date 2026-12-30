@@ -15,6 +15,22 @@ import (
 	"github.com/living-metal/bronze/internal/db"
 )
 
+func TestNormalizeName(t *testing.T) {
+	t.Parallel()
+
+	longest := strings.Repeat("é", MaxNameLength)
+	for raw, want := range map[string]string{"  ops  ": "ops", longest: longest} {
+		if got, err := NormalizeName(raw); err != nil || got != want {
+			t.Errorf("NormalizeName(%q) = (%q, %v), want (%q, nil)", raw, got, err, want)
+		}
+	}
+	for _, bad := range []string{"", "   ", longest + "é", "a\x1bb", "a\nb", "\xff"} {
+		if _, err := NormalizeName(bad); !errors.Is(err, ErrInvalidName) {
+			t.Errorf("NormalizeName(%q) err = %v, want ErrInvalidName", bad, err)
+		}
+	}
+}
+
 func TestCurrencyParsingAndValidation(t *testing.T) {
 	t.Parallel()
 

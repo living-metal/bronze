@@ -101,6 +101,23 @@ func setupIntegrationPools(t *testing.T) testPools {
 	}
 }
 
+// migrateDownTo rolls back one migration at a time until version is the latest applied one.
+func migrateDownTo(ctx context.Context, t *testing.T, migrator *pgxpool.Pool, version int64) {
+	t.Helper()
+	for {
+		var current int64
+		if err := migrator.QueryRow(ctx, "SELECT max(version_id) FROM goose_db_version").Scan(&current); err != nil {
+			t.Fatalf("read migration version: %v", err)
+		}
+		if current == version {
+			return
+		}
+		if err := db.MigrateDown(ctx, migrator, migrations.FS); err != nil {
+			t.Fatalf("MigrateDown(from %d, target %d) error = %v", current, version, err)
+		}
+	}
+}
+
 func mustNewID(t *testing.T) uuid.UUID {
 	t.Helper()
 	id, err := db.NewID()
@@ -134,6 +151,30 @@ func provisionTenant(ctx context.Context, t *testing.T, migratorPool *pgxpool.Po
 	}
 }
 
+// seedSource creates one active Stripe source. Unlike CreateAPIKey, it works on every schema version.
+func seedSource(ctx context.Context, t *testing.T, appPool *pgxpool.Pool, tc db.TenantContext) uuid.UUID {
+	t.Helper()
+	sourceID := mustNewID(t)
+	if err := db.WithTenantTx(ctx, appPool, tc, func(txCtx context.Context, tx pgx.Tx) error {
+		_, err := sqlcgen.New(tx).CreateSource(txCtx, sqlcgen.CreateSourceParams{
+			ID:                      sourceID,
+			TenantID:                tc.TenantID,
+			Environment:             string(tc.Environment),
+			Name:                    "Stripe " + string(tc.Environment),
+			Provider:                "stripe",
+			Status:                  "active",
+			SigningSecretCiphertext: []byte("synthetic_aes256gcm_ciphertext_bytes"),
+			KeyVersion:              1,
+			ReplayWindowSeconds:     300,
+			Config:                  []byte(`{"mode":"synthetic"}`),
+		})
+		return err
+	}); err != nil {
+		t.Fatalf("seedSource(%s, %s) failed: %v", tc.TenantID, tc.Environment, err)
+	}
+	return sourceID
+}
+
 func seedTenantEnvResources(
 	ctx context.Context,
 	t *testing.T,
@@ -145,7 +186,7 @@ func seedTenantEnvResources(
 	t.Helper()
 
 	tc := db.TenantContext{TenantID: tenantID, Environment: env}
-	sourceID = mustNewID(t)
+	sourceID = seedSource(ctx, t, appPool, tc)
 	keyID = mustNewID(t)
 
 	keyPrefix = "brz_test_" + prefixSuffix
@@ -155,8 +196,7 @@ func seedTenantEnvResources(
 	salt := []byte("0123456789abcdef")
 
 	if err := db.WithTenantTx(ctx, appPool, tc, func(txCtx context.Context, tx pgx.Tx) error {
-		q := sqlcgen.New(tx)
-		if _, keyErr := q.CreateAPIKey(txCtx, sqlcgen.CreateAPIKeyParams{
+		_, keyErr := sqlcgen.New(tx).CreateAPIKey(txCtx, sqlcgen.CreateAPIKeyParams{
 			ID:          keyID,
 			TenantID:    tenantID,
 			Environment: string(env),
@@ -165,26 +205,8 @@ func seedTenantEnvResources(
 			KeySalt:     salt,
 			KeyHash:     syntheticSaltedHash(salt, "raw:"+keyPrefix),
 			Scopes:      []string{"read", "ingest"},
-		}); keyErr != nil {
-			return fmt.Errorf("create api key: %w", keyErr)
-		}
-
-		if _, srcErr := q.CreateSource(txCtx, sqlcgen.CreateSourceParams{
-			ID:                      sourceID,
-			TenantID:                tenantID,
-			Environment:             string(env),
-			Name:                    "Stripe " + string(env),
-			Provider:                "stripe",
-			Status:                  "active",
-			SigningSecretCiphertext: []byte("synthetic_aes256gcm_ciphertext_bytes"),
-			KeyVersion:              1,
-			ReplayWindowSeconds:     300,
-			Config:                  []byte(`{"mode":"synthetic"}`),
-		}); srcErr != nil {
-			return fmt.Errorf("create source: %w", srcErr)
-		}
-
-		return nil
+		})
+		return keyErr
 	}); err != nil {
 		t.Fatalf("seedTenantEnvResources(%s, %s) failed: %v", tenantID, env, err)
 	}
@@ -374,8 +396,8 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		t.Fatalf("VerifyRuntimeReadiness() after restoring River grants error = %v", err)
 	}
 
-	// Every delivery table privilege is required, so readiness must fail when any single one is missing.
-	for _, table := range deliveryTables {
+	// Every privilege on these tables is required, so readiness must fail when any single one is missing.
+	for _, table := range slices.Concat([]string{"api_keys", "sources"}, deliveryTables) {
 		grants := "SELECT, INSERT, UPDATE"
 		switch {
 		case slices.Contains(appendOnlyDeliveryTables, table):
@@ -401,10 +423,10 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		}
 	}
 	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err != nil {
-		t.Fatalf("VerifyRuntimeReadiness() after restoring delivery grants error = %v", err)
+		t.Fatalf("VerifyRuntimeReadiness() after restoring table grants error = %v", err)
 	}
 
-	// 2. Round-trip migration 4 (4 -> 3 -> 4): the rollback removes only the delivery tables,
+	// 2. Round-trip migration 4 (latest -> 3 -> latest): its rollback removes only the delivery tables,
 	// readiness fails closed without them and re-applying restores every privilege.
 	countTables := func(tables []string) int {
 		t.Helper()
@@ -416,14 +438,12 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		}
 		return count
 	}
-	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
-		t.Fatalf("MigrateDown(4->3) error = %v", err)
-	}
+	migrateDownTo(ctx, t, pools.migrator, 3)
 	if got := countTables(deliveryTables); got != 0 {
-		t.Fatalf("delivery tables after MigrateDown(4->3) = %d, want 0", got)
+		t.Fatalf("delivery tables after rollback to 3 = %d, want 0", got)
 	}
 	if got := countTables(ledgerTables); got != len(ledgerTables) {
-		t.Fatalf("ledger tables after MigrateDown(4->3) = %d, want %d", got, len(ledgerTables))
+		t.Fatalf("ledger tables after rollback to 3 = %d, want %d", got, len(ledgerTables))
 	}
 	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err == nil {
 		t.Fatal("VerifyRuntimeReadiness() succeeded after rolling back migration 4, want error")
@@ -432,30 +452,25 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		MigrationsFS: migrations.FS,
 		RiverSchema:  db.DefaultRiverSchema,
 	}); err != nil {
-		t.Fatalf("MigrateUp(3->4) error = %v", err)
+		t.Fatalf("MigrateUp(3->latest) error = %v", err)
 	}
 	if got := countTables(deliveryTables); got != len(deliveryTables) {
-		t.Fatalf("delivery tables after MigrateUp(3->4) = %d, want %d", got, len(deliveryTables))
+		t.Fatalf("delivery tables after MigrateUp(3->latest) = %d, want %d", got, len(deliveryTables))
 	}
 	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err != nil {
-		t.Fatalf("VerifyRuntimeReadiness() after MigrateUp(3->4) error = %v", err)
+		t.Fatalf("VerifyRuntimeReadiness() after MigrateUp(3->latest) error = %v", err)
 	}
 
-	// Roll back migrations 4 -> 3 -> 2 and verify readiness fails closed when the v0.2.0 tables
+	// Roll back to migration 2 and verify readiness fails closed when the v0.2.0 tables
 	// are absent, then verify concurrent MigrateDown serialization across 2 -> 1 and refusal on
 	// 1 -> 0 without AllowDestructive.
-	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
-		t.Fatalf("MigrateDown(4->3) error = %v", err)
-	}
-	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
-		t.Fatalf("MigrateDown(3->2) error = %v", err)
-	}
+	migrateDownTo(ctx, t, pools.migrator, 2)
 	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err == nil {
 		t.Fatal("VerifyRuntimeReadiness() succeeded after rolling back migration 3, want error")
 	}
 	// The rollback must restore a split function that works without canonical_events.
 	if _, err := pools.migrator.Exec(ctx, "SELECT public.split_raw_events_default_partition($1)", time.Date(2019, time.January, 1, 0, 0, 0, 0, time.UTC)); err != nil {
-		t.Fatalf("split_raw_events_default_partition() after MigrateDown(3->2) error = %v", err)
+		t.Fatalf("split_raw_events_default_partition() after rollback to 2 error = %v", err)
 	}
 
 	var (
@@ -495,8 +510,8 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 	migTenantB := mustNewID(t)
 	provisionTenant(ctx, t, pools.migrator, migTenantA, "mig-a-"+migTenantA.String()[24:])
 	provisionTenant(ctx, t, pools.migrator, migTenantB, "mig-b-"+migTenantB.String()[24:])
-	srcA, _, _ := seedTenantEnvResources(ctx, t, pools.app, migTenantA, db.EnvLive, "miga")
-	srcB, _, _ := seedTenantEnvResources(ctx, t, pools.app, migTenantB, db.EnvSandbox, "migb")
+	srcA := seedSource(ctx, t, pools.app, db.TenantContext{TenantID: migTenantA, Environment: db.EnvLive})
+	srcB := seedSource(ctx, t, pools.app, db.TenantContext{TenantID: migTenantB, Environment: db.EnvSandbox})
 
 	type seededReceipt struct {
 		tc      db.TenantContext
@@ -575,26 +590,18 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 		}
 	}
 
-	// Upgrade populated schema 1 -> 2 -> 3 -> 4 and verify all multi-tenant receipts survive into monthly partitions.
+	// Upgrade populated schema from 1 to latest and verify all multi-tenant receipts survive into monthly partitions.
 	if err := db.MigrateUp(ctx, pools.migrator, db.MigrateOptions{
 		MigrationsFS: migrations.FS,
 		RiverSchema:  db.DefaultRiverSchema,
 	}); err != nil {
-		t.Fatalf("MigrateUp(populated 1->4) error = %v", err)
+		t.Fatalf("MigrateUp(populated 1->latest) error = %v", err)
 	}
-	assertReceiptsPreserved("after populated upgrade 1->4")
+	assertReceiptsPreserved("after populated upgrade 1->latest")
 
-	// Downgrade populated schema 4 -> 3 -> 2 -> 1 and verify all multi-tenant receipts survive unpartitioned.
-	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
-		t.Fatalf("MigrateDown(populated 4->3) error = %v", err)
-	}
-	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
-		t.Fatalf("MigrateDown(populated 3->2) error = %v", err)
-	}
-	if err := db.MigrateDown(ctx, pools.migrator, migrations.FS); err != nil {
-		t.Fatalf("MigrateDown(populated 2->1) error = %v", err)
-	}
-	assertReceiptsPreserved("after populated downgrade 4->3->2->1")
+	// Downgrade populated schema from latest to 1 and verify all multi-tenant receipts survive unpartitioned.
+	migrateDownTo(ctx, t, pools.migrator, 1)
+	assertReceiptsPreserved("after populated downgrade to 1")
 
 	// 4. Explicitly opt in to destructive rollback of migration 1, verify readiness fails closed, then MigrateUp.
 	if err := db.MigrateDownWithOptions(ctx, pools.migrator, migrations.FS, db.MigrateDownOptions{AllowDestructive: true}); err != nil {
@@ -676,6 +683,124 @@ func TestRLSIntegration_ForceRLSAndMigrationRoundTrip(t *testing.T) {
 	if riverRLSEnabled {
 		t.Fatal("river.river_job must not have tenant RLS enabled")
 	}
+}
+
+func TestRLSIntegration_AccessScopesMigration(t *testing.T) {
+	pools := setupIntegrationPools(t)
+	ctx := t.Context()
+
+	tenantA, tenantB := mustNewID(t), mustNewID(t)
+	provisionTenant(ctx, t, pools.migrator, tenantA, "scopes-a-"+tenantA.String()[24:])
+	provisionTenant(ctx, t, pools.migrator, tenantB, "scopes-b-"+tenantB.String()[24:])
+	live := db.TenantContext{TenantID: tenantA, Environment: db.EnvLive}
+
+	insertKey := func(conn sqlcgen.DBTX, tc db.TenantContext, createdBy *uuid.UUID, scopes ...string) (uuid.UUID, error) {
+		t.Helper()
+		id := mustNewID(t)
+		prefix := "brz_test_" + id.String()[24:]
+		if tc.Environment == db.EnvLive {
+			prefix = "brz_live_" + id.String()[24:]
+		}
+		salt := []byte("0123456789abcdef")
+		_, err := sqlcgen.New(conn).CreateAPIKey(ctx, sqlcgen.CreateAPIKeyParams{
+			ID:             id,
+			TenantID:       tc.TenantID,
+			Environment:    string(tc.Environment),
+			Name:           "Scopes key",
+			KeyPrefix:      prefix,
+			KeySalt:        salt,
+			KeyHash:        syntheticSaltedHash(salt, "raw:"+prefix),
+			Scopes:         scopes,
+			CreatedByKeyID: createdBy,
+		})
+		return id, err
+	}
+	insertKeyAsApp := func(tc db.TenantContext, createdBy *uuid.UUID, scopes ...string) (id uuid.UUID, err error) {
+		t.Helper()
+		err = db.WithTenantTx(ctx, pools.app, tc, func(_ context.Context, tx pgx.Tx) error {
+			var insErr error
+			id, insErr = insertKey(tx, tc, createdBy, scopes...)
+			return insErr
+		})
+		return id, err
+	}
+
+	// The migrator may only insert keys that no other key created.
+	adminKey, err := insertKey(pools.migrator, live, nil, db.ScopeAdmin, db.ScopePayload)
+	if err != nil {
+		t.Fatalf("migrator insert without creator error = %v", err)
+	}
+	_, err = insertKey(pools.migrator, live, &adminKey, db.ScopeRead)
+	assertPGErrorCode(t, err, "42501", "migrator insert with creator")
+	for _, stmt := range []string{
+		"UPDATE public.api_keys SET name = 'changed' WHERE id = $1",
+		"DELETE FROM public.api_keys WHERE id = $1",
+	} {
+		tag, execErr := pools.migrator.Exec(ctx, stmt, adminKey)
+		if execErr != nil || tag.RowsAffected() != 0 {
+			t.Fatalf("migrator %q = (%d rows, %v), want (0, nil)", stmt, tag.RowsAffected(), execErr)
+		}
+	}
+
+	// A creator must be in the same tenant and environment.
+	payloadKey, err := insertKeyAsApp(live, &adminKey, db.ScopePayload)
+	if err != nil {
+		t.Fatalf("app insert with creator error = %v", err)
+	}
+	for _, other := range []db.TenantContext{
+		{TenantID: tenantB, Environment: db.EnvLive},
+		{TenantID: tenantA, Environment: db.EnvSandbox},
+	} {
+		creator, insErr := insertKeyAsApp(other, nil, db.ScopeAdmin)
+		if insErr != nil {
+			t.Fatalf("insert creator in %+v error = %v", other, insErr)
+		}
+		_, insErr = insertKeyAsApp(live, &creator, db.ScopeRead)
+		assertPGErrorCode(t, insErr, "23503", fmt.Sprintf("app insert with creator in %+v", other))
+	}
+	_, err = insertKeyAsApp(live, nil, "root")
+	assertPGErrorCode(t, err, "23514", "app insert with unknown scope")
+
+	assertKey := func(stage string, id uuid.UUID, wantScope string, wantRevoked bool) {
+		t.Helper()
+		var (
+			scopes  []string
+			revoked bool
+		)
+		if qErr := pools.migrator.QueryRow(ctx,
+			"SELECT scopes, revoked_at IS NOT NULL FROM public.api_keys WHERE id = $1", id,
+		).Scan(&scopes, &revoked); qErr != nil {
+			t.Fatalf("%s: read key %s: %v", stage, id, qErr)
+		}
+		if !slices.Equal(scopes, []string{wantScope}) || revoked != wantRevoked {
+			t.Fatalf("%s: key = (scopes=%v, revoked=%t), want ([%s], %t)", stage, scopes, revoked, wantScope, wantRevoked)
+		}
+	}
+
+	// The old constraint rejects payload, so the rollback strips it and revokes keys that held nothing else.
+	migrateDownTo(ctx, t, pools.migrator, 4)
+	assertKey("after rollback", adminKey, db.ScopeAdmin, false)
+	assertKey("after rollback", payloadKey, db.ScopeRead, true)
+	var rlsForced bool
+	if err := pools.migrator.QueryRow(ctx,
+		"SELECT relforcerowsecurity FROM pg_class WHERE oid = 'public.api_keys'::regclass",
+	).Scan(&rlsForced); err != nil || !rlsForced {
+		t.Fatalf("api_keys relforcerowsecurity after rollback = (%t, %v), want (true, nil)", rlsForced, err)
+	}
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err == nil || !strings.Contains(err.Error(), "public.api_keys") {
+		t.Fatalf("VerifyRuntimeReadiness() after rollback err = %v, want public.api_keys error", err)
+	}
+
+	if err := db.MigrateUp(ctx, pools.migrator, db.MigrateOptions{
+		MigrationsFS: migrations.FS,
+		RiverSchema:  db.DefaultRiverSchema,
+	}); err != nil {
+		t.Fatalf("MigrateUp() after rollback error = %v", err)
+	}
+	if err := db.VerifyRuntimeReadiness(ctx, pools.app, db.DefaultRiverSchema); err != nil {
+		t.Fatalf("VerifyRuntimeReadiness() after re-migrate error = %v", err)
+	}
+	assertKey("after re-migrate", payloadKey, db.ScopeRead, true)
 }
 
 func TestRLSIntegration_FailClosedCrossTenantAndCrossEnv(t *testing.T) {
@@ -1653,7 +1778,11 @@ func TestRLSIntegration_SecurityDefinerBootstrapAndSimpleProtocol(t *testing.T) 
 
 	// 3. Verify WithTenantTx + sqlcgen also works over SimpleProtocol.
 	if txErr := db.WithTenantTx(ctx, simplePool, authed.TenantContext(), func(txCtx context.Context, tx pgx.Tx) error {
-		sources, listErr := sqlcgen.New(tx).ListSources(txCtx)
+		sources, listErr := sqlcgen.New(tx).ListSources(txCtx, sqlcgen.ListSourcesParams{
+			TenantID:    tenantID,
+			Environment: string(db.EnvLive),
+			PageLimit:   10,
+		})
 		if listErr != nil {
 			return listErr
 		}

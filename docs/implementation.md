@@ -1,18 +1,34 @@
 # Bronze · Developer surfaces
 
-All examples are design proposals. Confirm the name before fixing identifiers in public contracts. A later rename of API headers or key prefixes will require a compatibility plan.
+The `tenants`, `keys` and `sources` commands work as described under [Operator commands](#operator-commands). All other examples are design proposals. Confirm the name before fixing identifiers in public contracts. A later rename of API headers or key prefixes will require a compatibility plan.
 
 | Surface | Working identifier |
 | --- | --- |
 | Product page | `livingmetal.dev/bronze` |
 | Repository and Go module | `github.com/living-metal/bronze` |
 | OCI image | `ghcr.io/living-metal/bronze` |
-| Command | `bronze serve`, `worker`, `migrate`, `simulate`, `routes`, `dlq` |
+| Command | `bronze serve`, `worker`, `migrate`, `tenants`, `keys`, `sources`, `simulate`, `routes`, `dlq` |
 | Configuration | `bronze.yaml` |
 | Postgres roles | `bronze_migrator`, `bronze_app` |
 | Request headers | `X-Bronze-Signature`, `X-Bronze-Timestamp`, `X-Bronze-Delivery-Id`, `X-Bronze-Idempotency-Key` |
 | Redacted key examples | `brz_test_…`, `brz_live_…` |
 | Hosted intake | Defer. Reserve service naming for a separate product decision. |
+
+## Operator commands
+
+| Command | Connects to | Needs |
+| --- | --- | --- |
+| `bronze tenants create`, `create-key` | PostgreSQL | `BRONZE_MIGRATOR_DATABASE_URL` |
+| `bronze keys create`, `list`, `revoke` | API | A key with `admin` |
+| `bronze sources list`, `get` | API | A key with `read` |
+| `bronze sources create`, `update`, `pause`, `resume`, `disable`, `rotate-secret`, `finish-rotation` | API | A key with `admin` |
+
+- **stdout** carries only the result: a table or a short sentence. With `--json`, the `keys` and `sources` commands print the API's answer as one line instead, without the one-time key.
+- **stderr** carries the heading, warnings, the hint for the next page and errors. The heading names the environment and the command, for example `◎ Bronze  sandbox  keys create`. `tenants create` has no environment to show.
+- **Exit code** is 0 on success and 1 on any failure.
+- **Color** is not used yet, so `NO_COLOR` and pipes change nothing.
+- **Secrets:** A new key goes only to the `--secrets-out` file. A signing secret comes from stdin or `BRONZE_SOURCE_SECRET`, never from a flag.
+- **Uncertain results:** If a change to a key or source was sent but no clear answer came back, the error says that it may have been applied and what to check. The commands repeat a request only after HTTP 429.
 
 ## Terminal
 

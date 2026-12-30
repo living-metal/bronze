@@ -8,9 +8,10 @@ INSERT INTO public.api_keys (
   key_salt,
   key_hash,
   scopes,
-  expires_at
+  expires_at,
+  created_by_key_id
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 RETURNING
   id,
   tenant_id,
@@ -22,7 +23,8 @@ RETURNING
   revoked_at,
   last_used_at,
   created_at,
-  updated_at;
+  updated_at,
+  created_by_key_id;
 
 -- name: GetAPIKeyByID :one
 SELECT
@@ -36,7 +38,8 @@ SELECT
   revoked_at,
   last_used_at,
   created_at,
-  updated_at
+  updated_at,
+  created_by_key_id
 FROM public.api_keys
 WHERE id = $1;
 
@@ -52,9 +55,26 @@ SELECT
   revoked_at,
   last_used_at,
   created_at,
-  updated_at
+  updated_at,
+  created_by_key_id
 FROM public.api_keys
-ORDER BY created_at DESC, id DESC;
+WHERE tenant_id = sqlc.arg(tenant_id)
+  AND environment = sqlc.arg(environment)
+  AND (
+    sqlc.narg(cursor_time)::timestamptz IS NULL
+    OR (created_at, id) < (sqlc.narg(cursor_time)::timestamptz, sqlc.narg(cursor_id)::uuid)
+  )
+ORDER BY created_at DESC, id DESC
+LIMIT sqlc.arg(page_limit);
+
+-- Holds off a concurrent revoke until the grant commits.
+-- name: LockAPIKeyForGrant :one
+SELECT scopes, expires_at
+FROM public.api_keys
+WHERE id = $1
+  AND revoked_at IS NULL
+  AND (expires_at IS NULL OR expires_at > now())
+FOR SHARE;
 
 -- name: RevokeAPIKey :one
 UPDATE public.api_keys

@@ -53,7 +53,7 @@ test-rls: ## Run Postgres RLS and database integration tests as bronze_app again
 	BRONZE_REQUIRE_DB_TESTS=1 \
 	BRONZE_TEST_MIGRATOR_DATABASE_URL=$${BRONZE_TEST_MIGRATOR_DATABASE_URL:-postgres://bronze_migrator:bronze_migrator_dev@127.0.0.1:5432/bronze_test?sslmode=disable} \
 	BRONZE_TEST_APP_DATABASE_URL=$${BRONZE_TEST_APP_DATABASE_URL:-postgres://bronze_app:bronze_app_dev@127.0.0.1:5432/bronze_test?sslmode=disable} \
-	go test -p 1 -race -count=1 -v ./... -run 'Test(RLS|Ingest|ZeroDrop|Ledger|Routing|Delivery)Integration'
+	go test -p 1 -race -count=1 -v ./... -run 'Test(RLS|Ingest|ZeroDrop|Ledger|Routing|Delivery|Access|Sources|CLI)Integration'
 
 sqlc: ## Regenerate type-safe Go code from db/queries via sqlc
 	rm -f internal/db/sqlcgen/*.go

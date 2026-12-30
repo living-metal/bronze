@@ -199,7 +199,7 @@ func TestVerifyRolesAndRuntimeReadiness(t *testing.T) {
 		t.Fatal("VerifyMigratorRole(bronze_app) succeeded, want error")
 	}
 
-	readyQuerier := func(role string, super, bypass bool, flags [20]bool) RowQuerier {
+	readyQuerier := func(role string, super, bypass bool, flags [21]bool) RowQuerier {
 		return fnQuerier{row: fnRow{scanFn: func(dest ...any) error {
 			s, ok := dest[0].(*string)
 			if !ok {
@@ -227,7 +227,7 @@ func TestVerifyRolesAndRuntimeReadiness(t *testing.T) {
 		}}}
 	}
 
-	var allOK [20]bool
+	var allOK [21]bool
 	for i := range allOK {
 		allOK[i] = true
 	}

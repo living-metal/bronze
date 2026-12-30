@@ -7,3 +7,8 @@ RETURNING id, name, slug, status, created_at, updated_at;
 SELECT id, name, slug, status, created_at, updated_at
 FROM public.tenants
 WHERE id = $1;
+
+-- name: GetTenantBySlug :one
+SELECT id, name, slug, status, created_at, updated_at
+FROM public.tenants
+WHERE slug = $1;

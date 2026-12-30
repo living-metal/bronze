@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -22,6 +23,8 @@ const (
 	MaxExternalIDLength = 256
 	// MaxEventTypeLength bounds dot-delimited canonical event_type strings.
 	MaxEventTypeLength = 128
+	// MaxNameLength bounds operator-supplied names, in characters.
+	MaxNameLength = 128
 )
 
 var (
@@ -39,7 +42,19 @@ var (
 	ErrInvalidStatus = errors.New("invalid transaction status")
 	// ErrInvalidProviderSlug indicates a provider slug violates ^[a-z][a-z0-9_]{1,63}$.
 	ErrInvalidProviderSlug = errors.New("invalid provider slug")
+	// ErrInvalidName indicates an operator-supplied name that is empty, too long or not printable text.
+	ErrInvalidName = errors.New("name must be 1 to 128 characters without control characters")
 )
+
+// NormalizeName trims and validates an operator-supplied name.
+func NormalizeName(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" || !utf8.ValidString(name) || utf8.RuneCountInString(name) > MaxNameLength ||
+		strings.ContainsFunc(name, unicode.IsControl) {
+		return "", ErrInvalidName
+	}
+	return name, nil
+}
 
 // EventType is a provider-agnostic, lowercase dot-delimited canonical event type.
 type EventType string

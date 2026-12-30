@@ -13,11 +13,14 @@ import (
 	"github.com/danielgtaylor/huma/v2/adapters/humachi"
 	"github.com/go-chi/chi/v5"
 
+	"github.com/living-metal/bronze/internal/access"
 	"github.com/living-metal/bronze/internal/config"
 	"github.com/living-metal/bronze/internal/delivery"
 	"github.com/living-metal/bronze/internal/ledger"
 	"github.com/living-metal/bronze/internal/logging"
+	"github.com/living-metal/bronze/internal/ratelimit"
 	"github.com/living-metal/bronze/internal/routing"
+	"github.com/living-metal/bronze/internal/sources"
 )
 
 const (
@@ -47,6 +50,9 @@ type Options struct {
 	Readiness           ReadinessChecker
 	Ingester            Ingester
 	Authenticator       KeyAuthenticator
+	TenantLimiter       *ratelimit.TenantLimiter
+	Keys                access.KeyService
+	Sources             sources.Service
 	Ledger              ledger.QueryStore
 	Routes              routing.Service
 	Deliveries          delivery.QueryStore
@@ -85,10 +91,11 @@ func New(opts Options) *Server {
 
 	r := chi.NewRouter()
 	r.Use(requestContextAndLoggingMiddleware(logger))
-	r.Use(apiAuthMiddleware(opts.Authenticator))
+	r.Use(apiAuthMiddleware(opts.Authenticator, opts.TenantLimiter))
 
 	humaCfg := huma.DefaultConfig(APITitle, APIVersion)
 	humaCfg.Info.Description = "Self-hosted financial webhook hub with transactional PostgreSQL intake, tenant RLS isolation and delivery history."
+	humaCfg.Transformers = append(humaCfg.Transformers, dropRejectedValues)
 
 	humaAPI := humachi.New(r, humaCfg)
 
@@ -99,10 +106,25 @@ func New(opts Options) *Server {
 
 	s.registerSystemRoutes(opts.Readiness)
 	s.registerIngestRoute(opts.Ingester, opts.MaxIngestBodyBytes, opts.MaxConcurrentIngest, opts.IngestTimeout)
+	s.registerKeyRoutes(opts.Keys)
+	s.registerSourceRoutes(opts.Sources)
 	s.registerLedgerRoutes(opts.Ledger)
 	s.registerDeliveryRoutes(opts.Routes, opts.Deliveries, opts.Replay)
 
 	return s
+}
+
+// dropRejectedValues removes the rejected input that Huma and its JSON parser copy into error responses, because it can hold a secret.
+func dropRejectedValues(_ huma.Context, _ string, v any) (any, error) {
+	if problem, ok := v.(*huma.ErrorModel); ok {
+		for _, detail := range problem.Errors {
+			detail.Value = nil
+			if problem.Status == http.StatusBadRequest && detail.Location == "body" { // a parser error quotes what it stopped at
+				detail.Message = "request body is not valid JSON"
+			}
+		}
+	}
+	return v, nil
 }
 
 func (s *Server) registerSystemRoutes(readiness ReadinessChecker) {

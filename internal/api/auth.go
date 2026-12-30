@@ -14,6 +14,7 @@ import (
 	"github.com/living-metal/bronze/internal/crypto"
 	"github.com/living-metal/bronze/internal/db"
 	"github.com/living-metal/bronze/internal/logging"
+	"github.com/living-metal/bronze/internal/ratelimit"
 )
 
 // ErrUnauthorized indicates missing, malformed, unknown, revoked, expired or mismatched API key credentials.
@@ -83,39 +84,53 @@ func AuthenticatedAPIKeyFromContext(ctx context.Context) (db.AuthenticatedAPIKey
 	return key, ok
 }
 
-func requiredScopeForAPIRequest(method, path string) (scope string, protected bool) {
-	isReadMethod := method == http.MethodGet || method == http.MethodHead
-	switch {
-	case path == "/v1/routes" || strings.HasPrefix(path, "/v1/routes/"):
-		if isReadMethod {
-			return "read", true
-		}
-		return "admin", true
-	case path == "/v1/dlq" || strings.HasPrefix(path, "/v1/dlq/"):
-		if isReadMethod {
-			return "read", true
-		}
-		return "replay", true
-	case path == "/v1/events" || strings.HasPrefix(path, "/v1/events/"),
-		path == "/v1/transactions" || strings.HasPrefix(path, "/v1/transactions/"),
-		path == "/v1/observations" || strings.HasPrefix(path, "/v1/observations/"),
-		path == "/v1/deliveries" || strings.HasPrefix(path, "/v1/deliveries/"):
-		if isReadMethod {
-			return "read", true
-		}
-		return "admin", true
-	default:
-		return "", false
+// requiredScopeForAPIRequest returns the scope a request needs. An empty scope means the path is public.
+// explicit is false when no rule names the path, in which case scope is admin.
+func requiredScopeForAPIRequest(method, path string) (scope string, explicit bool) {
+	if path != "/v1" && !strings.HasPrefix(path, "/v1/") {
+		return "", true
 	}
+
+	isReadMethod := method == http.MethodGet || method == http.MethodHead
+	resource, rest, _ := strings.Cut(strings.TrimPrefix(path, "/v1/"), "/")
+	switch resource {
+	case "ingest":
+		if method == http.MethodPost && rest != "" && !strings.Contains(rest, "/") {
+			return "", true
+		}
+	case "api-keys":
+		return db.ScopeAdmin, true
+	case "dlq":
+		if isReadMethod {
+			return db.ScopeRead, true
+		}
+		return db.ScopeReplay, true
+	case "deliveries", "events", "observations", "routes", "sources", "transactions":
+		if isReadMethod {
+			return db.ScopeRead, true
+		}
+		return db.ScopeAdmin, true
+	}
+	return db.ScopeAdmin, false
 }
 
-// apiAuthMiddleware enforces Bearer API key authentication and endpoint-required scopes
-// on protected /v1/* management and query paths before Huma parses or validates inputs.
-func apiAuthMiddleware(auth KeyAuthenticator) func(http.Handler) http.Handler {
+// findsOrRevokesKeys reports whether r lists the API keys or revokes one.
+func findsOrRevokesKeys(r *http.Request) bool {
+	if r.Method == http.MethodGet {
+		return r.URL.Path == "/v1/api-keys"
+	}
+	id, isRevoke := strings.CutSuffix(strings.TrimPrefix(r.URL.Path, "/v1/api-keys/"), "/revoke")
+	return r.Method == http.MethodPost && isRevoke && id != "" && !strings.Contains(id, "/")
+}
+
+// apiAuthMiddleware enforces Bearer API key authentication, the tenant rate limit and endpoint-required
+// scopes on every /v1 path except webhook ingestion, before Huma parses or validates inputs.
+// The limit never stops an admin from finding and revoking a key, because a leaked one may be using it up.
+func apiAuthMiddleware(auth KeyAuthenticator, limiter *ratelimit.TenantLimiter) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			requiredScope, protected := requiredScopeForAPIRequest(r.Method, r.URL.Path)
-			if !protected {
+			requiredScope, _ := requiredScopeForAPIRequest(r.Method, r.URL.Path)
+			if requiredScope == "" {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -147,8 +162,16 @@ func apiAuthMiddleware(auth KeyAuthenticator) func(http.Handler) http.Handler {
 				return
 			}
 
+			if !authed.HasScope(db.ScopeAdmin) || !findsOrRevokesKeys(r) {
+				if retryAfter, allowed := limiter.Allow(authed.TenantContext(), time.Now()); !allowed {
+					w.Header().Set("Retry-After", ratelimit.RetryAfterSeconds(retryAfter))
+					writeProblem(w, logger, http.StatusTooManyRequests, "Too Many Requests", "tenant api rate limit exceeded")
+					return
+				}
+			}
+
 			if !authed.HasScope(requiredScope) {
-				writeProblem(w, logger, http.StatusForbidden, "Forbidden", "api key lacks required scope")
+				writeProblem(w, logger, http.StatusForbidden, "Forbidden", fmt.Sprintf("api key lacks required scope %q", requiredScope))
 				return
 			}
 

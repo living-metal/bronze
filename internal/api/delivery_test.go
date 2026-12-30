@@ -196,7 +196,7 @@ func TestDeliveryEndpointsScopesAndErrors(t *testing.T) {
 			if rec := expect("required scope", withErr(key, nil), ep.wantStatus); !strings.Contains(rec.Body.String(), ep.wantBody) {
 				t.Fatalf("body = %s, want it to contain %s", rec.Body, ep.wantBody)
 			}
-			for _, scope := range []string{"read", "replay", "admin", "ingest"} {
+			for _, scope := range []string{"read", "replay", "admin", "ingest", "payload"} {
 				if other := scopedKey(scope); !other.HasScope(ep.scope) {
 					expect(scope+" key", withErr(other, nil), http.StatusForbidden)
 				}
@@ -305,6 +305,43 @@ func TestRouteWritesPassInput(t *testing.T) {
 			if rec.Code != http.StatusBadRequest || !strings.Contains(rec.Body.String(), "destination_url is blocked") {
 				t.Fatalf("%v = %d (body=%s), want 400 with the reason", sentinel, rec.Code, rec.Body)
 			}
+		}
+	}
+}
+
+func TestRawRouteWritesNeedPayloadScope(t *testing.T) {
+	t.Parallel()
+
+	const create = `{"name":"Billing","destination_url":"https://billing.example.com/hooks","payload_mode":"raw"}`
+	routePath := "/v1/routes/" + uuid.Must(uuid.NewV7()).String()
+
+	for _, tc := range []struct {
+		scopes []string
+		want   bool
+	}{
+		{[]string{"admin"}, false},
+		{[]string{"admin", "payload"}, true},
+	} {
+		routes := &stubRoutes{}
+		opts := Options{Authenticator: stubAuthenticator{key: scopedKey(tc.scopes...)}, Routes: routes}
+		if rec := callAPI(t, opts, http.MethodPost, "/v1/routes", create); rec.Code != http.StatusCreated || routes.created.AllowRawPayload != tc.want {
+			t.Fatalf("create with %v = %d, AllowRawPayload = %t, want 201 and %t", tc.scopes, rec.Code, routes.created.AllowRawPayload, tc.want)
+		}
+		if rec := callAPI(t, opts, http.MethodPatch, routePath, `{"payload_mode":"raw"}`); rec.Code != http.StatusOK || routes.updated.AllowRawPayload != tc.want {
+			t.Fatalf("update with %v = %d, AllowRawPayload = %t, want 200 and %t", tc.scopes, rec.Code, routes.updated.AllowRawPayload, tc.want)
+		}
+	}
+
+	opts := Options{
+		Authenticator: stubAuthenticator{key: scopedKey("admin")},
+		Routes:        &stubRoutes{err: fmt.Errorf("update route: %w", routing.ErrPayloadScopeRequired)},
+	}
+	for _, rec := range []*httptest.ResponseRecorder{
+		callAPI(t, opts, http.MethodPost, "/v1/routes", create),
+		callAPI(t, opts, http.MethodPatch, routePath, `{"payload_mode":"raw"}`),
+	} {
+		if rec.Code != http.StatusForbidden || !strings.Contains(rec.Body.String(), "payload") {
+			t.Fatalf("refused raw route = %d (body=%s), want 403 naming payload", rec.Code, rec.Body)
 		}
 	}
 }
@@ -490,6 +527,8 @@ func TestDeliveryOpenAPI(t *testing.T) {
 	for _, want := range []struct{ method, path, text string }{
 		{"post", "/v1/routes", "must all match on a single ledger entry"},
 		{"patch", "/v1/routes/{id}", "must all match on a single ledger entry"},
+		{"post", "/v1/routes", "needs a key with the `payload` scope"},
+		{"patch", "/v1/routes/{id}", "needs a key with the `payload` scope"},
 		{"post", "/v1/routes/{id}/status", "A `disabled` route skips new events"},
 		{"post", "/v1/dlq/replay", "only entries with `status: \"open\"` are selected"},
 	} {

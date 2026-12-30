@@ -202,9 +202,24 @@ SELECT
   CASE
     WHEN to_regclass('public.sources') IS NOT NULL
     THEN has_table_privilege(current_user, 'public.sources', 'SELECT')
+      AND has_table_privilege(current_user, 'public.sources', 'INSERT')
       AND has_table_privilege(current_user, 'public.sources', 'UPDATE')
     ELSE false
   END AS can_use_sources,
+  CASE
+    WHEN to_regclass('public.api_keys') IS NOT NULL
+    THEN has_table_privilege(current_user, 'public.api_keys', 'SELECT')
+      AND has_table_privilege(current_user, 'public.api_keys', 'INSERT')
+      AND has_table_privilege(current_user, 'public.api_keys', 'UPDATE')
+      AND EXISTS (
+        SELECT 1
+        FROM pg_attribute
+        WHERE attrelid = to_regclass('public.api_keys')
+          AND attname = 'created_by_key_id'
+          AND NOT attisdropped
+      )
+    ELSE false
+  END AS can_use_api_keys,
   CASE
     WHEN to_regclass('public.tenants') IS NOT NULL
     THEN has_table_privilege(current_user, 'public.tenants', 'SELECT')
@@ -325,6 +340,7 @@ func VerifyRuntimeReadiness(ctx context.Context, q RowQuerier, riverSchema strin
 		canUseRawEvents          bool
 		canUseDedup              bool
 		canUseSources            bool
+		canUseAPIKeys            bool
 		canReadTenants           bool
 		canUseCanonicalEvents    bool
 		canUseLedgerEntries      bool
@@ -350,6 +366,7 @@ func VerifyRuntimeReadiness(ctx context.Context, q RowQuerier, riverSchema strin
 		&canUseRawEvents,
 		&canUseDedup,
 		&canUseSources,
+		&canUseAPIKeys,
 		&canReadTenants,
 		&canUseCanonicalEvents,
 		&canUseLedgerEntries,
@@ -390,7 +407,10 @@ func VerifyRuntimeReadiness(ctx context.Context, q RowQuerier, riverSchema strin
 		return errors.New("missing SELECT/INSERT privileges on public.raw_event_dedup; run bronze migrate up")
 	}
 	if !canUseSources {
-		return errors.New("missing SELECT/UPDATE privileges on public.sources; run bronze migrate up")
+		return errors.New("missing SELECT/INSERT/UPDATE privileges on public.sources; run bronze migrate up")
+	}
+	if !canUseAPIKeys {
+		return errors.New("missing SELECT/INSERT/UPDATE privileges or columns on public.api_keys; run bronze migrate up")
 	}
 	if !canReadTenants {
 		return errors.New("missing SELECT privilege on public.tenants; run bronze migrate up")

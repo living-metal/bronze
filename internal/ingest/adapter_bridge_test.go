@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+	"strconv"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/living-metal/bronze/internal/adapter"
 	"github.com/living-metal/bronze/internal/crypto"
 	"github.com/living-metal/bronze/internal/db"
+	"github.com/living-metal/bronze/internal/ratelimit"
 )
 
 const providerSynthetic = "synthetic"
@@ -56,9 +58,16 @@ func (syntheticAdapter) ClassifyEvent(_ context.Context, in adapter.ClassifyInpu
 	return adapter.EventClassification{ProviderEventType: body.Kind}, err
 }
 
-type recordingStore struct{ persisted []PersistParams }
+type recordingStore struct {
+	persisted []PersistParams
+	staleOnce bool
+}
 
 func (s *recordingStore) PersistWebhook(_ context.Context, params PersistParams) (PersistResult, error) {
+	if s.staleOnce {
+		s.staleOnce = false
+		return PersistResult{}, ErrStaleSourceRevision
+	}
 	s.persisted = append(s.persisted, params)
 	return PersistResult{RawEventID: uuid.Must(uuid.NewV7())}, nil
 }
@@ -288,5 +297,111 @@ func TestServiceIngestRejectsInvalidCustomHMACConfigAtLoad(t *testing.T) {
 	_, err := svc.Ingest(t.Context(), uuid.Must(uuid.NewV7()), http.Header{}, []byte(`{"id":"evt_1"}`))
 	if err == nil || errors.Is(err, ErrInvalidSignature) || errors.Is(err, ErrInvalidPayload) || len(store.persisted) != 0 {
 		t.Fatalf("Ingest(invalid config) err = %v, want a source load error, not a client error", err)
+	}
+}
+
+func TestServiceIngestTenantLimit(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1772323200, 0)
+	secret := []byte("synthetic_limit_secret")
+	body := []byte(`{"id":"evt_017","type":"charge.succeeded"}`)
+	signed, forged := http.Header{}, http.Header{}
+	signed.Set("Stripe-Signature", ComputeStripeSignatureHeader(secret, now, body))
+	forged.Set("Stripe-Signature", ComputeStripeSignatureHeader([]byte("synthetic_wrong_secret"), now, body))
+	sourceID := uuid.Must(uuid.NewV7())
+
+	svc, store := newRegistryTestService(t, ProviderStripe, secret, nil)
+	svc.now = func() time.Time { return now }
+	svc.SetTenantLimiter(ratelimit.NewTenantLimiter(1))
+	for i := range 20 {
+		if _, err := svc.Ingest(t.Context(), sourceID, forged, body); !errors.Is(err, ErrInvalidSignature) && !errors.Is(err, ErrSourceRefreshThrottled) {
+			t.Fatalf("forged webhook %d err = %v, want ErrInvalidSignature or ErrSourceRefreshThrottled", i+1, err)
+		}
+	}
+	// The first signed webhook is verified twice and must still count once.
+	store.staleOnce = true
+	for i := range 2 {
+		if _, err := svc.Ingest(t.Context(), sourceID, signed, body); err != nil {
+			t.Fatalf("signed webhook %d within the burst err = %v", i+1, err)
+		}
+	}
+	_, err := svc.Ingest(t.Context(), sourceID, signed, body)
+	var limited *RateLimitError
+	if !errors.As(err, &limited) || limited.RetryAfter <= 0 || limited.RetryAfter > time.Second {
+		t.Errorf("signed webhook over the limit err = %v, want *RateLimitError with 0 < RetryAfter <= 1s", err)
+	}
+	if len(store.persisted) != 2 {
+		t.Errorf("persisted %d webhooks, want 2", len(store.persisted))
+	}
+
+	svc, store = newRegistryTestService(t, ProviderStripe, secret, nil)
+	svc.now = func() time.Time { return now }
+	for i := range 20 {
+		if _, err := svc.Ingest(t.Context(), sourceID, signed, body); err != nil {
+			t.Fatalf("signed webhook %d without a limiter err = %v", i+1, err)
+		}
+	}
+	if len(store.persisted) != 20 {
+		t.Errorf("persisted %d webhooks without a limiter, want 20", len(store.persisted))
+	}
+}
+
+// A correctly signed webhook is refused only by the source's current settings, never by cached ones.
+func TestServiceIngestRereadsSettingsBeforeRefusing(t *testing.T) {
+	t.Parallel()
+
+	now := time.Unix(1772323200, 0)
+	old := now.Add(-10 * time.Minute)
+	secret := []byte("synthetic_settings_secret")
+	unchanged := func(*db.SourceContext) {}
+	paused := func(sc *db.SourceContext) { sc.Status = "paused" }
+	for _, tc := range []struct {
+		name   string
+		change func(*db.SourceContext)
+		sentAt time.Time
+		body   string
+		want   error
+	}{
+		{"longer replay window", func(sc *db.SourceContext) { sc.ReplayWindowSeconds = 3600 }, old, `{"id":"evt_2"}`, nil},
+		{"new event ID mapping", func(sc *db.SourceContext) {
+			sc.Config = []byte(`{"mapping":{"external_event_id":"$.ref"}}`)
+		}, now, `{"ref":"evt_2"}`, nil},
+		{"paused, old webhook", paused, old, `{"id":"evt_2"}`, ErrSourcePaused},
+		{"paused, no event ID", paused, now, `{"ref":"evt_2"}`, ErrSourcePaused},
+		{"unchanged, old webhook", unchanged, old, `{"id":"evt_2"}`, ErrTimestampExpired},
+		{"unchanged, no event ID", unchanged, now, `{"ref":"evt_2"}`, ErrInvalidPayload},
+	} {
+		svc, store := newConfiguredTestService(t, ProviderCustomHMAC, `{}`, secret, nil)
+		svc.now = func() time.Time { return now }
+		resolve, change, loads := svc.cache.resolver, unchanged, 0
+		svc.cache.resolver = func(ctx context.Context, id uuid.UUID) (db.SourceContext, error) {
+			loads++
+			sc, err := resolve(ctx, id)
+			change(&sc)
+			return sc, err
+		}
+		sourceID := uuid.Must(uuid.NewV7())
+		send := func(sentAt time.Time, body string) error {
+			headers := http.Header{}
+			ts := strconv.FormatInt(sentAt.Unix(), 10)
+			headers.Set("X-Webhook-Timestamp", ts)
+			headers.Set("X-Webhook-Signature", ComputeCustomHMACSignature(secret, ts, []byte(body)))
+			_, err := svc.Ingest(t.Context(), sourceID, headers, []byte(body))
+			return err
+		}
+		if err := send(now, `{"id":"evt_1"}`); err != nil {
+			t.Fatalf("%s: first webhook err = %v", tc.name, err)
+		}
+		change = tc.change
+		if err := send(tc.sentAt, tc.body); !errors.Is(err, tc.want) {
+			t.Errorf("%s: err = %v, want %v", tc.name, err, tc.want)
+		}
+		if loads != 2 {
+			t.Errorf("%s: source loaded %d times, want 2", tc.name, loads)
+		}
+		if tc.want == nil && (len(store.persisted) != 2 || store.persisted[1].ExternalEventID != "evt_2") {
+			t.Errorf("%s: webhook not stored as evt_2", tc.name)
+		}
 	}
 }

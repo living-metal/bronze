@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -601,6 +602,145 @@ func TestRoutingIntegration_CRUDRevisionsRotationAndPauseResume(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestRoutingIntegration_RawRoutesNeedPayloadScope(t *testing.T) {
+	env := setupRoutingIntegrationEnv(t)
+	ctx := t.Context()
+	svc := env.newService(t, env.river)
+	canonical, raw := routing.PayloadModeCanonical, routing.PayloadModeRaw
+	sameURL, newURL, newName, newAttempts := testDestination, "https://other.example.com/hooks", "renamed", int32(3)
+
+	// assertUnchanged checks that a refused update left the route and its revisions alone.
+	assertUnchanged := func(t *testing.T, tc db.TenantContext, want routing.RouteRecord) {
+		t.Helper()
+		if got, err := svc.GetRoute(ctx, tc, want.ID); err != nil || !reflect.DeepEqual(got, want) {
+			t.Errorf("refused update: route = %+v, error = %v, want %+v", got, err, want)
+		}
+		if revisions, err := svc.ListRouteRevisions(ctx, tc, want.ID); err != nil || len(revisions) != 1 {
+			t.Errorf("refused update: revisions = %+v, error = %v, want 1", revisions, err)
+		}
+	}
+
+	t.Run("create raw", func(t *testing.T) {
+		tc, _ := env.provisionTenant(ctx, t)
+		input := routing.CreateRouteInput{Name: "raw", DestinationURL: testDestination, PayloadMode: raw}
+		if _, err := svc.CreateRoute(ctx, tc, input); !errors.Is(err, routing.ErrPayloadScopeRequired) {
+			t.Errorf("CreateRoute() without the scope error = %v, want ErrPayloadScopeRequired", err)
+		}
+		if page, err := svc.ListRoutes(ctx, tc, routing.RouteFilter{}); err != nil || len(page.Data) != 0 {
+			t.Errorf("refused create: routes = %+v, error = %v, want none", page.Data, err)
+		}
+		input.AllowRawPayload = true
+		if created, err := svc.CreateRoute(ctx, tc, input); err != nil || created.Route.PayloadMode != raw {
+			t.Errorf("CreateRoute() with the scope = %+v, error = %v", created, err)
+		}
+	})
+
+	for _, tt := range []struct {
+		name         string
+		from         string
+		change       routing.UpdateRouteInput
+		needsPayload bool
+	}{
+		{"canonical to raw", canonical, routing.UpdateRouteInput{PayloadMode: &raw}, true},
+		{"raw, new destination", raw, routing.UpdateRouteInput{DestinationURL: &newURL}, true},
+		{"raw, same destination sent again", raw, routing.UpdateRouteInput{PayloadMode: &raw, DestinationURL: &sameURL}, false},
+		{"raw, new max_attempts", raw, routing.UpdateRouteInput{MaxAttempts: &newAttempts}, false},
+		{"raw, new name", raw, routing.UpdateRouteInput{Name: &newName}, false},
+		{"raw to canonical with a new destination", raw, routing.UpdateRouteInput{PayloadMode: &canonical, DestinationURL: &newURL}, false},
+		{"canonical to raw with a new destination", canonical, routing.UpdateRouteInput{PayloadMode: &raw, DestinationURL: &newURL}, true},
+	} {
+		for _, allow := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, scope %t", tt.name, allow), func(t *testing.T) {
+				tc, _ := env.provisionTenant(ctx, t)
+				created, err := svc.CreateRoute(ctx, tc, routing.CreateRouteInput{
+					Name: "route", DestinationURL: testDestination, PayloadMode: tt.from, AllowRawPayload: true,
+				})
+				if err != nil {
+					t.Fatalf("CreateRoute() error = %v", err)
+				}
+
+				change := tt.change
+				change.AllowRawPayload = allow
+				updated, err := svc.UpdateRoute(ctx, tc, created.Route.ID, change)
+				if tt.needsPayload && !allow {
+					if !errors.Is(err, routing.ErrPayloadScopeRequired) {
+						t.Errorf("UpdateRoute() error = %v, want ErrPayloadScopeRequired", err)
+					}
+					assertUnchanged(t, tc, created.Route)
+					return
+				}
+
+				want := created.Route
+				if change.Name != nil {
+					want.Name = *change.Name
+				}
+				if change.DestinationURL != nil {
+					want.DestinationURL = *change.DestinationURL
+				}
+				if change.PayloadMode != nil {
+					want.PayloadMode = *change.PayloadMode
+				}
+				if change.MaxAttempts != nil {
+					want.MaxAttempts = *change.MaxAttempts
+				}
+				want.CurrentRevision, want.UpdatedAt = 2, updated.UpdatedAt
+				if err != nil || !reflect.DeepEqual(updated, want) {
+					t.Errorf("UpdateRoute() = %+v, error = %v, want %+v", updated, err, want)
+				}
+			})
+		}
+	}
+
+	// The payload mode changes while an update without the scope waits for the route lock.
+	for _, tt := range []struct {
+		name     string
+		from, to string
+		change   routing.UpdateRouteInput
+	}{
+		{"switched to raw while a destination change waits", canonical, raw, routing.UpdateRouteInput{DestinationURL: &newURL}},
+		{"switched to canonical while an update that keeps it raw waits", raw, canonical, routing.UpdateRouteInput{PayloadMode: &raw}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tc, _ := env.provisionTenant(ctx, t)
+			created, err := svc.CreateRoute(ctx, tc, routing.CreateRouteInput{
+				Name: "race", DestinationURL: testDestination, PayloadMode: tt.from, AllowRawPayload: true,
+			})
+			if err != nil {
+				t.Fatalf("CreateRoute() error = %v", err)
+			}
+
+			updated := make(chan error, 1)
+			env.inTenantTx(ctx, t, tc, func(txCtx context.Context, tx pgx.Tx) error {
+				if _, updErr := tx.Exec(txCtx, `UPDATE public.routes SET payload_mode = $2 WHERE id = $1`, created.Route.ID, tt.to); updErr != nil {
+					return updErr
+				}
+				go func() {
+					_, updErr := svc.UpdateRoute(ctx, tc, created.Route.ID, tt.change)
+					updated <- updErr
+				}()
+				for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+					var waiting bool
+					if qErr := tx.QueryRow(txCtx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))`).Scan(&waiting); qErr != nil {
+						return qErr
+					}
+					if waiting {
+						return nil
+					}
+					if time.Now().After(deadline) {
+						return errors.New("the update never waited for the route lock")
+					}
+				}
+			})
+			if err := <-updated; !errors.Is(err, routing.ErrPayloadScopeRequired) {
+				t.Errorf("UpdateRoute() error = %v, want ErrPayloadScopeRequired", err)
+			}
+			want := created.Route
+			want.PayloadMode = tt.to
+			assertUnchanged(t, tc, want)
+		})
+	}
 }
 
 func TestRoutingIntegration_ResumeInBatches(t *testing.T) {

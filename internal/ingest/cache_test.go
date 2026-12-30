@@ -412,6 +412,67 @@ func TestSourceCacheConcurrentEvictionAndRefreshRace(t *testing.T) {
 	}
 }
 
+func TestSourceCacheDoesNotServePausedSources(t *testing.T) {
+	t.Parallel()
+
+	kr, err := crypto.NewKeyring(1, map[int32][]byte{1: make([]byte, crypto.KeySize)})
+	if err != nil {
+		t.Fatalf("NewKeyring() error = %v", err)
+	}
+	tenantID := uuid.Must(uuid.NewV7())
+	sourceID := uuid.Must(uuid.NewV7())
+	ct, _, err := kr.Encrypt([]byte("synthetic_paused_secret"), crypto.SourceSecretAAD(tenantID, string(db.EnvLive), sourceID, 1))
+	if err != nil {
+		t.Fatalf("Encrypt() error = %v", err)
+	}
+
+	status, keyVersion := "paused", int32(1)
+	now := time.Unix(1772323200, 0)
+	cache, err := NewSourceCache(func(_ context.Context, id uuid.UUID) (db.SourceContext, error) {
+		return db.SourceContext{
+			SourceID:                  id,
+			TenantID:                  tenantID,
+			Environment:               db.EnvLive,
+			Provider:                  ProviderStripe,
+			Status:                    status,
+			SigningSecretCiphertext:   ct,
+			KeyVersion:                1,
+			SecondarySecretCiphertext: ct,
+			SecondaryKeyVersion:       &keyVersion,
+			ReplayWindowSeconds:       300,
+			Config:                    []byte(`{}`),
+		}, nil
+	}, kr, SourceCacheOptions{Now: func() time.Time { return now }})
+	if err != nil {
+		t.Fatalf("NewSourceCache() error = %v", err)
+	}
+
+	got, fromCache, err := cache.Get(t.Context(), sourceID)
+	if err != nil || fromCache || got.Context.Status != "paused" || got.PrimarySecret != nil || got.SecondarySecret != nil {
+		t.Fatalf("Get(paused) = (%v, fromCache=%v, err=%v), want a paused load without secrets", got, fromCache, err)
+	}
+	status = "active"
+	for _, wantCached := range []bool{false, true} {
+		got, fromCache, err = cache.Get(t.Context(), sourceID)
+		if err != nil || fromCache != wantCached || got.Context.Status != "active" {
+			t.Fatalf("Get(resumed) = (status=%q, fromCache=%v, err=%v), want (active, %v, nil)", got.Context.Status, fromCache, err, wantCached)
+		}
+	}
+
+	cachedSecret := cache.entries[sourceID].source.PrimarySecret
+	status = "paused"
+	got, err = cache.ForceRefresh(t.Context(), sourceID, got.Generation)
+	if err != nil || got.Context.Status != "paused" {
+		t.Fatalf("ForceRefresh(paused) = (status=%q, err=%v), want (paused, nil)", got.Context.Status, err)
+	}
+	if _, ok := cache.entries[sourceID]; ok {
+		t.Error("paused load left an entry in the cache")
+	}
+	if !bytes.Equal(cachedSecret, make([]byte, len(cachedSecret))) {
+		t.Error("paused load did not zero the replaced entry's secret")
+	}
+}
+
 func TestSourceCacheBackgroundPruner(t *testing.T) {
 	t.Parallel()
 

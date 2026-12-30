@@ -111,7 +111,7 @@ func (s *Server) registerLedgerRoutes(store ledger.QueryStore) {
 		Type:         "http",
 		Scheme:       "bearer",
 		BearerFormat: "opaque",
-		Description:  "Tenant- and environment-scoped API key (brz_live_... or brz_test_...) with `read`, `replay` or `admin` scope.",
+		Description:  "Tenant- and environment-scoped API key (brz_live_... or brz_test_...) with `read`, `replay`, `payload` or `admin` scope.",
 	}
 
 	bearerSecurity := []map[string][]string{
@@ -126,7 +126,7 @@ func (s *Server) registerLedgerRoutes(store ledger.QueryStore) {
 		Description: "Returns a cursor-paginated list of immutable normalized canonical events scoped to the authenticated tenant and environment.",
 		Tags:        []string{"events"},
 		Security:    bearerSecurity,
-		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity, http.StatusInternalServerError, http.StatusServiceUnavailable},
+		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity, http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable},
 	}, func(ctx context.Context, input *ListEventsInput) (*ListEventsOutput, error) {
 		authed, ok := AuthenticatedAPIKeyFromContext(ctx)
 		if !ok {
@@ -157,7 +157,7 @@ func (s *Server) registerLedgerRoutes(store ledger.QueryStore) {
 		Description: "Fetches a single immutable normalized canonical event scoped to the authenticated tenant and environment.",
 		Tags:        []string{"events"},
 		Security:    bearerSecurity,
-		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity, http.StatusInternalServerError, http.StatusServiceUnavailable},
+		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity, http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable},
 	}, func(ctx context.Context, input *GetEventInput) (*GetEventOutput, error) {
 		authed, ok := AuthenticatedAPIKeyFromContext(ctx)
 		if !ok {
@@ -191,7 +191,7 @@ func (s *Server) registerLedgerRoutes(store ledger.QueryStore) {
 		Description: "Returns a cursor-paginated list of materialized transaction state projections with exact int64 minor-unit totals.",
 		Tags:        []string{"transactions"},
 		Security:    bearerSecurity,
-		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity, http.StatusInternalServerError, http.StatusServiceUnavailable},
+		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity, http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable},
 	}, func(ctx context.Context, input *ListTransactionsInput) (*ListTransactionsOutput, error) {
 		authed, ok := AuthenticatedAPIKeyFromContext(ctx)
 		if !ok {
@@ -222,7 +222,7 @@ func (s *Server) registerLedgerRoutes(store ledger.QueryStore) {
 		Description: "Fetches the current monotonic state projection of a single transaction scoped to the authenticated tenant and environment.",
 		Tags:        []string{"transactions"},
 		Security:    bearerSecurity,
-		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity, http.StatusInternalServerError, http.StatusServiceUnavailable},
+		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity, http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable},
 	}, func(ctx context.Context, input *GetTransactionInput) (*GetTransactionOutput, error) {
 		authed, ok := AuthenticatedAPIKeyFromContext(ctx)
 		if !ok {
@@ -256,7 +256,7 @@ func (s *Server) registerLedgerRoutes(store ledger.QueryStore) {
 		Description: "Returns a cursor-paginated audit trail of append-only ledger entries belonging to a projected transaction.",
 		Tags:        []string{"transactions"},
 		Security:    bearerSecurity,
-		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity, http.StatusInternalServerError, http.StatusServiceUnavailable},
+		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusNotFound, http.StatusUnprocessableEntity, http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable},
 	}, func(ctx context.Context, input *ListTransactionEntriesInput) (*ListTransactionEntriesOutput, error) {
 		authed, ok := AuthenticatedAPIKeyFromContext(ctx)
 		if !ok {
@@ -302,7 +302,7 @@ func (s *Server) registerLedgerRoutes(store ledger.QueryStore) {
 		Description: "Returns a cursor-paginated stream of portable Beryl-aligned financial observations derived from immutable ledger entries and canonical events while keeping receipt, event and business object identities explicitly linked. The top-level direction states whether each amount moved in or out, so failed refunds, reinstated disputes and failed paid payouts appear as compensating credits and a returned payment appears as a sale with direction debit.",
 		Tags:        []string{"observations"},
 		Security:    bearerSecurity,
-		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity, http.StatusInternalServerError, http.StatusServiceUnavailable},
+		Errors:      []int{http.StatusBadRequest, http.StatusUnauthorized, http.StatusForbidden, http.StatusUnprocessableEntity, http.StatusTooManyRequests, http.StatusInternalServerError, http.StatusServiceUnavailable},
 	}, func(ctx context.Context, input *ListObservationsInput) (*ListObservationsOutput, error) {
 		authed, ok := AuthenticatedAPIKeyFromContext(ctx)
 		if !ok {

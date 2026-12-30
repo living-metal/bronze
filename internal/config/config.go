@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"regexp"
 	"strconv"
 	"strings"
@@ -83,6 +82,9 @@ type Config struct {
 	MaxConcurrentIngest int
 	IngestTimeout       time.Duration
 
+	TenantAPIRateLimit    int
+	TenantIngestRateLimit int // 0 turns the limit off
+
 	LogLevel  string
 	LogFormat string
 
@@ -140,6 +142,7 @@ func Defaults() Config {
 		MaxIngestBodyBytes:          1 << 20, // 1 MiB
 		MaxConcurrentIngest:         256,
 		IngestTimeout:               5 * time.Second,
+		TenantAPIRateLimit:          50,
 		LogLevel:                    "info",
 		LogFormat:                   "json",
 		DBSimpleProtocol:            false,
@@ -162,11 +165,6 @@ func Defaults() Config {
 		SourceCacheTTL:              60 * time.Second,
 		SourceRefreshCooldown:       5 * time.Second,
 	}
-}
-
-// LoadFromEnv loads configuration from process environment variables.
-func LoadFromEnv() (Config, error) {
-	return Load(os.LookupEnv)
 }
 
 // Load reads configuration using the provided environment lookup function.
@@ -221,6 +219,12 @@ func Load(lookup func(string) (string, bool)) (Config, error) {
 		return Config{}, err
 	}
 	if cfg.MaxConcurrentIngest, err = parseIntEnv(lookup, "BRONZE_MAX_CONCURRENT_INGEST", cfg.MaxConcurrentIngest); err != nil {
+		return Config{}, err
+	}
+	if cfg.TenantAPIRateLimit, err = parseIntEnv(lookup, "BRONZE_TENANT_API_RATE_LIMIT", cfg.TenantAPIRateLimit); err != nil {
+		return Config{}, err
+	}
+	if cfg.TenantIngestRateLimit, err = parseIntEnv(lookup, "BRONZE_TENANT_INGEST_RATE_LIMIT", cfg.TenantIngestRateLimit); err != nil {
 		return Config{}, err
 	}
 	if cfg.WorkerMaxWorkers, err = parseIntEnv(lookup, "BRONZE_WORKER_MAX_WORKERS", cfg.WorkerMaxWorkers); err != nil {
@@ -321,6 +325,12 @@ func (c Config) Validate() error {
 	}
 	if c.IngestTimeout <= 0 {
 		return errors.New("BRONZE_INGEST_TIMEOUT must be positive")
+	}
+	if c.TenantAPIRateLimit < 1 || c.TenantAPIRateLimit > 1000000 {
+		return errors.New("BRONZE_TENANT_API_RATE_LIMIT must be between 1 and 1000000")
+	}
+	if c.TenantIngestRateLimit < 0 || c.TenantIngestRateLimit > 1000000 {
+		return errors.New("BRONZE_TENANT_INGEST_RATE_LIMIT must be between 0 and 1000000")
 	}
 	switch strings.ToLower(c.LogLevel) {
 	case "debug", "info", "warn", "error":

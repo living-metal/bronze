@@ -177,8 +177,16 @@ func TestBootstrapRedactionAndVerifyHash(t *testing.T) {
 		t.Fatalf("unexpected HasScope results for ak: %+v", ak.Scopes)
 	}
 
-	adminKey := AuthenticatedAPIKey{Scopes: []string{"admin"}}
-	if !adminKey.HasScope("ingest") || !adminKey.HasScope("replay") {
-		t.Fatal("admin scope should imply all scopes")
+	adminKey := AuthenticatedAPIKey{Scopes: []string{ScopeAdmin}}
+	for _, scope := range []string{ScopeAdmin, ScopeRead, ScopeIngest, ScopeReplay} {
+		if !adminKey.HasScope(scope) {
+			t.Errorf("admin key lacks %s", scope)
+		}
+	}
+	if adminKey.HasScope(ScopePayload) {
+		t.Error("admin must not imply payload")
+	}
+	if !(AuthenticatedAPIKey{Scopes: []string{ScopeAdmin, ScopePayload}}).HasScope(ScopePayload) {
+		t.Error("payload not honored")
 	}
 }
