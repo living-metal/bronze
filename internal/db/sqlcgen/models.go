@@ -12,19 +12,20 @@ import (
 )
 
 type ApiKey struct {
-	ID          uuid.UUID  `json:"id"`
-	TenantID    uuid.UUID  `json:"tenant_id"`
-	Environment string     `json:"environment"`
-	Name        string     `json:"name"`
-	KeyPrefix   string     `json:"key_prefix"`
-	KeySalt     []byte     `json:"key_salt"`
-	KeyHash     []byte     `json:"key_hash"`
-	Scopes      []string   `json:"scopes"`
-	ExpiresAt   *time.Time `json:"expires_at"`
-	RevokedAt   *time.Time `json:"revoked_at"`
-	LastUsedAt  *time.Time `json:"last_used_at"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+	ID             uuid.UUID  `json:"id"`
+	TenantID       uuid.UUID  `json:"tenant_id"`
+	Environment    string     `json:"environment"`
+	Name           string     `json:"name"`
+	KeyPrefix      string     `json:"key_prefix"`
+	KeySalt        []byte     `json:"key_salt"`
+	KeyHash        []byte     `json:"key_hash"`
+	Scopes         []string   `json:"scopes"`
+	ExpiresAt      *time.Time `json:"expires_at"`
+	RevokedAt      *time.Time `json:"revoked_at"`
+	LastUsedAt     *time.Time `json:"last_used_at"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+	CreatedByKeyID *uuid.UUID `json:"created_by_key_id"`
 }
 
 type CanonicalEvent struct {

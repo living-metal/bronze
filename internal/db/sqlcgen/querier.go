@@ -43,7 +43,10 @@ type Querier interface {
 	GetRouteByIDForUpdate(ctx context.Context, id uuid.UUID) (Route, error)
 	GetRouteRevision(ctx context.Context, arg GetRouteRevisionParams) (RouteRevision, error)
 	GetSourceByID(ctx context.Context, id uuid.UUID) (GetSourceByIDRow, error)
+	// NO KEY: still holds off intake and other source changes, without blocking foreign key checks from workers.
+	GetSourceByIDForUpdate(ctx context.Context, id uuid.UUID) (GetSourceByIDForUpdateRow, error)
 	GetTenantByID(ctx context.Context, id uuid.UUID) (Tenant, error)
+	GetTenantBySlug(ctx context.Context, slug string) (Tenant, error)
 	GetTransactionByID(ctx context.Context, id uuid.UUID) (Transaction, error)
 	GetTransactionForUpdate(ctx context.Context, arg GetTransactionForUpdateParams) (Transaction, error)
 	InsertCanonicalEvent(ctx context.Context, arg InsertCanonicalEventParams) (InsertCanonicalEventRow, error)
@@ -57,7 +60,7 @@ type Querier interface {
 	InsertRoute(ctx context.Context, arg InsertRouteParams) (InsertRouteRow, error)
 	InsertRouteRevision(ctx context.Context, arg InsertRouteRevisionParams) (InsertRouteRevisionRow, error)
 	InsertTransactionIfNotExists(ctx context.Context, arg InsertTransactionIfNotExistsParams) (uuid.UUID, error)
-	ListAPIKeys(ctx context.Context) ([]ListAPIKeysRow, error)
+	ListAPIKeys(ctx context.Context, arg ListAPIKeysParams) ([]ListAPIKeysRow, error)
 	ListDeliveryAttempts(ctx context.Context, arg ListDeliveryAttemptsParams) ([]DeliveryAttempt, error)
 	ListLedgerEntriesByTransactionAfterCursor(ctx context.Context, arg ListLedgerEntriesByTransactionAfterCursorParams) ([]LedgerEntry, error)
 	ListLedgerEntriesByTransactionFirstPage(ctx context.Context, arg ListLedgerEntriesByTransactionFirstPageParams) ([]LedgerEntry, error)
@@ -66,7 +69,11 @@ type Querier interface {
 	ListPlannableRoutes(ctx context.Context, arg ListPlannableRoutesParams) ([]ListPlannableRoutesRow, error)
 	ListRawEvents(ctx context.Context, limit int32) ([]ListRawEventsRow, error)
 	ListRouteRevisions(ctx context.Context, arg ListRouteRevisionsParams) ([]RouteRevision, error)
-	ListSources(ctx context.Context) ([]ListSourcesRow, error)
+	ListSources(ctx context.Context, arg ListSourcesParams) ([]ListSourcesRow, error)
+	// Holds off a concurrent revoke until the grant commits.
+	LockAPIKeyForGrant(ctx context.Context, id uuid.UUID) (LockAPIKeyForGrantRow, error)
+	// Serializes creates and renames, so a SourceNameTaken answer holds until the transaction ends.
+	LockSourceNames(ctx context.Context, arg LockSourceNamesParams) error
 	LockTenantForIngest(ctx context.Context) (string, error)
 	MarkDLQEntryReplayed(ctx context.Context, arg MarkDLQEntryReplayedParams) (MarkDLQEntryReplayedRow, error)
 	// Lock the route with GetRouteByIDForShare and confirm it is still inactive before locking the
@@ -84,9 +91,14 @@ type Querier interface {
 	RotateRouteSigningSecret(ctx context.Context, arg RotateRouteSigningSecretParams) (RotateRouteSigningSecretRow, error)
 	RotateSourceSecrets(ctx context.Context, arg RotateSourceSecretsParams) (RotateSourceSecretsRow, error)
 	SnoozeDelivery(ctx context.Context, arg SnoozeDeliveryParams) (SnoozeDeliveryRow, error)
+	SourceNameTaken(ctx context.Context, arg SourceNameTakenParams) (bool, error)
 	UpdateRoute(ctx context.Context, arg UpdateRouteParams) (UpdateRouteRow, error)
 	UpdateRouteBreakerState(ctx context.Context, arg UpdateRouteBreakerStateParams) (time.Time, error)
 	UpdateRouteStatus(ctx context.Context, arg UpdateRouteStatusParams) (UpdateRouteStatusRow, error)
+	// Every change to a source must advance updated_at, because intake compares it. now() is when the transaction began,
+	// which can be before a change that committed while this one waited for a lock.
+	UpdateSourceSettings(ctx context.Context, arg UpdateSourceSettingsParams) (UpdateSourceSettingsRow, error)
+	UpdateSourceStatus(ctx context.Context, arg UpdateSourceStatusParams) (UpdateSourceStatusRow, error)
 	UpdateTransactionProjection(ctx context.Context, arg UpdateTransactionProjectionParams) (UpdateTransactionProjectionRow, error)
 	// The no-op update locks an existing row, so one round trip both creates and locks the state.
 	UpsertAndLockRouteBreakerState(ctx context.Context, arg UpsertAndLockRouteBreakerStateParams) (RouteBreakerState, error)

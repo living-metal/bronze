@@ -466,6 +466,27 @@ func TestConfigCache(t *testing.T) {
 	}
 }
 
+func TestConfigIdentityPaths(t *testing.T) {
+	t.Parallel()
+
+	for config, want := range map[string][2]string{
+		`{}`: {"", ""},
+		`{"mapping":{"external_event_id":"$.id","event_type":"$.type"}}`:          {"$.id", "$.type"},
+		`{"mapping":{"external_object_id":"$.data.id"}}`:                          {"", ""},
+		`{"mapping":{"external_event_id":"$.meta.uid"}}`:                          {"$.meta.uid", ""},
+		`{"mapping":{"event_type":"$['kind']"}}`:                                  {"", "$['kind']"},
+		`{"mapping":{"external_event_id":"$.meta.uid","event_type":"$['kind']"}}`: {"$.meta.uid", "$['kind']"},
+	} {
+		cfg, err := ParseAndValidateConfig([]byte(config))
+		if err != nil {
+			t.Fatalf("ParseAndValidateConfig(%s) error = %v", config, err)
+		}
+		if eventID, eventType := cfg.IdentityPaths(); eventID != want[0] || eventType != want[1] {
+			t.Errorf("IdentityPaths() of %s = (%s, %s), want %v", config, eventID, eventType, want)
+		}
+	}
+}
+
 func TestAdapterMethodsShareConfigConcurrently(t *testing.T) {
 	t.Parallel()
 

@@ -22,12 +22,6 @@ func newMigrateCmd(rootOpts *rootOptions) *cobra.Command {
 		allowDestructive bool
 	)
 
-	migrateCmd := &cobra.Command{
-		Use:   "migrate",
-		Short: "Apply or roll back PostgreSQL goose and River schema migrations",
-	}
-	migrateCmd.PersistentFlags().StringVar(&migrationsDir, "dir", "", "Optional filesystem directory of SQL migrations (defaults to embedded migrations)")
-
 	upCmd := &cobra.Command{
 		Use:   "up",
 		Short: "Apply all pending goose application and River queue migrations",
@@ -132,7 +126,8 @@ func newMigrateCmd(rootOpts *rootOptions) *cobra.Command {
 	}
 	downCmd.Flags().BoolVar(&allowDestructive, "allow-destructive", false, "Allow rolling back the initial schema migration (drops all application tables)")
 
-	migrateCmd.AddCommand(upCmd, downCmd)
+	migrateCmd := groupCmd("migrate", "Apply or roll back PostgreSQL goose and River schema migrations", upCmd, downCmd)
+	migrateCmd.PersistentFlags().StringVar(&migrationsDir, "dir", "", "Optional filesystem directory of SQL migrations (defaults to embedded migrations)")
 	return migrateCmd
 }
 

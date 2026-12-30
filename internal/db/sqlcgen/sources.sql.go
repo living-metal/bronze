@@ -51,7 +51,7 @@ UPDATE public.sources
 SET
   secondary_secret_ciphertext = NULL,
   secondary_key_version = NULL,
-  updated_at = now()
+  updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
 WHERE id = $1
 RETURNING
   id,
@@ -235,6 +235,64 @@ func (q *Queries) GetSourceByID(ctx context.Context, id uuid.UUID) (GetSourceByI
 	return i, err
 }
 
+const getSourceByIDForUpdate = `-- name: GetSourceByIDForUpdate :one
+SELECT
+  id,
+  tenant_id,
+  environment,
+  name,
+  provider,
+  status,
+  key_version,
+  secondary_key_version,
+  secret_rotated_at,
+  replay_window_seconds,
+  config,
+  created_at,
+  updated_at
+FROM public.sources
+WHERE id = $1
+FOR NO KEY UPDATE
+`
+
+type GetSourceByIDForUpdateRow struct {
+	ID                  uuid.UUID       `json:"id"`
+	TenantID            uuid.UUID       `json:"tenant_id"`
+	Environment         string          `json:"environment"`
+	Name                string          `json:"name"`
+	Provider            string          `json:"provider"`
+	Status              string          `json:"status"`
+	KeyVersion          int32           `json:"key_version"`
+	SecondaryKeyVersion *int32          `json:"secondary_key_version"`
+	SecretRotatedAt     *time.Time      `json:"secret_rotated_at"`
+	ReplayWindowSeconds int32           `json:"replay_window_seconds"`
+	Config              json.RawMessage `json:"config"`
+	CreatedAt           time.Time       `json:"created_at"`
+	UpdatedAt           time.Time       `json:"updated_at"`
+}
+
+// NO KEY: still holds off intake and other source changes, without blocking foreign key checks from workers.
+func (q *Queries) GetSourceByIDForUpdate(ctx context.Context, id uuid.UUID) (GetSourceByIDForUpdateRow, error) {
+	row := q.db.QueryRow(ctx, getSourceByIDForUpdate, id)
+	var i GetSourceByIDForUpdateRow
+	err := row.Scan(
+		&i.ID,
+		&i.TenantID,
+		&i.Environment,
+		&i.Name,
+		&i.Provider,
+		&i.Status,
+		&i.KeyVersion,
+		&i.SecondaryKeyVersion,
+		&i.SecretRotatedAt,
+		&i.ReplayWindowSeconds,
+		&i.Config,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const listSources = `-- name: ListSources :many
 SELECT
   id,
@@ -251,8 +309,27 @@ SELECT
   created_at,
   updated_at
 FROM public.sources
+WHERE tenant_id = $1
+  AND environment = $2
+  AND ($3::text IS NULL OR name = $3::text)
+  AND ($4::text IS NULL OR status = $4::text)
+  AND (
+    $5::timestamptz IS NULL
+    OR (created_at, id) < ($5::timestamptz, $6::uuid)
+  )
 ORDER BY created_at DESC, id DESC
+LIMIT $7
 `
+
+type ListSourcesParams struct {
+	TenantID    uuid.UUID  `json:"tenant_id"`
+	Environment string     `json:"environment"`
+	Name        *string    `json:"name"`
+	Status      *string    `json:"status"`
+	CursorTime  *time.Time `json:"cursor_time"`
+	CursorID    *uuid.UUID `json:"cursor_id"`
+	PageLimit   int32      `json:"page_limit"`
+}
 
 type ListSourcesRow struct {
 	ID                  uuid.UUID       `json:"id"`
@@ -270,8 +347,16 @@ type ListSourcesRow struct {
 	UpdatedAt           time.Time       `json:"updated_at"`
 }
 
-func (q *Queries) ListSources(ctx context.Context) ([]ListSourcesRow, error) {
-	rows, err := q.db.Query(ctx, listSources)
+func (q *Queries) ListSources(ctx context.Context, arg ListSourcesParams) ([]ListSourcesRow, error) {
+	rows, err := q.db.Query(ctx, listSources,
+		arg.TenantID,
+		arg.Environment,
+		arg.Name,
+		arg.Status,
+		arg.CursorTime,
+		arg.CursorID,
+		arg.PageLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -304,6 +389,21 @@ func (q *Queries) ListSources(ctx context.Context) ([]ListSourcesRow, error) {
 	return items, nil
 }
 
+const lockSourceNames = `-- name: LockSourceNames :exec
+SELECT pg_advisory_xact_lock(hashtextextended('bronze.source_names:' || $1::text || ':' || $2::text, 0))
+`
+
+type LockSourceNamesParams struct {
+	TenantID    string `json:"tenant_id"`
+	Environment string `json:"environment"`
+}
+
+// Serializes creates and renames, so a SourceNameTaken answer holds until the transaction ends.
+func (q *Queries) LockSourceNames(ctx context.Context, arg LockSourceNamesParams) error {
+	_, err := q.db.Exec(ctx, lockSourceNames, arg.TenantID, arg.Environment)
+	return err
+}
+
 const lockTenantForIngest = `-- name: LockTenantForIngest :one
 SELECT COALESCE(public.lock_tenant_for_ingest(), '')::text AS tenant_status
 `
@@ -323,7 +423,7 @@ SET
   signing_secret_ciphertext = $2,
   key_version = $3,
   secret_rotated_at = now(),
-  updated_at = now()
+  updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
 WHERE id = $1
 RETURNING
   id,
@@ -357,5 +457,99 @@ func (q *Queries) RotateSourceSecrets(ctx context.Context, arg RotateSourceSecre
 		&i.SecretRotatedAt,
 		&i.UpdatedAt,
 	)
+	return i, err
+}
+
+const sourceNameTaken = `-- name: SourceNameTaken :one
+SELECT EXISTS (
+  SELECT 1
+  FROM public.sources
+  WHERE tenant_id = $1
+    AND environment = $2
+    AND name = $3
+    AND id <> $4
+)
+`
+
+type SourceNameTakenParams struct {
+	TenantID    uuid.UUID `json:"tenant_id"`
+	Environment string    `json:"environment"`
+	Name        string    `json:"name"`
+	ExceptID    uuid.UUID `json:"except_id"`
+}
+
+func (q *Queries) SourceNameTaken(ctx context.Context, arg SourceNameTakenParams) (bool, error) {
+	row := q.db.QueryRow(ctx, sourceNameTaken,
+		arg.TenantID,
+		arg.Environment,
+		arg.Name,
+		arg.ExceptID,
+	)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
+const updateSourceSettings = `-- name: UpdateSourceSettings :one
+UPDATE public.sources
+SET
+  name = $2,
+  config = $3,
+  replay_window_seconds = $4,
+  updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
+WHERE id = $1
+RETURNING id, updated_at
+`
+
+type UpdateSourceSettingsParams struct {
+	ID                  uuid.UUID       `json:"id"`
+	Name                string          `json:"name"`
+	Config              json.RawMessage `json:"config"`
+	ReplayWindowSeconds int32           `json:"replay_window_seconds"`
+}
+
+type UpdateSourceSettingsRow struct {
+	ID        uuid.UUID `json:"id"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Every change to a source must advance updated_at, because intake compares it. now() is when the transaction began,
+// which can be before a change that committed while this one waited for a lock.
+func (q *Queries) UpdateSourceSettings(ctx context.Context, arg UpdateSourceSettingsParams) (UpdateSourceSettingsRow, error) {
+	row := q.db.QueryRow(ctx, updateSourceSettings,
+		arg.ID,
+		arg.Name,
+		arg.Config,
+		arg.ReplayWindowSeconds,
+	)
+	var i UpdateSourceSettingsRow
+	err := row.Scan(&i.ID, &i.UpdatedAt)
+	return i, err
+}
+
+const updateSourceStatus = `-- name: UpdateSourceStatus :one
+UPDATE public.sources
+SET
+  status = $2,
+  updated_at = GREATEST(clock_timestamp(), updated_at + interval '1 microsecond')
+WHERE id = $1
+RETURNING id, status, updated_at
+`
+
+type UpdateSourceStatusParams struct {
+	ID     uuid.UUID `json:"id"`
+	Status string    `json:"status"`
+}
+
+type UpdateSourceStatusRow struct {
+	ID        uuid.UUID `json:"id"`
+	Status    string    `json:"status"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+func (q *Queries) UpdateSourceStatus(ctx context.Context, arg UpdateSourceStatusParams) (UpdateSourceStatusRow, error) {
+	row := q.db.QueryRow(ctx, updateSourceStatus, arg.ID, arg.Status)
+	var i UpdateSourceStatusRow
+	err := row.Scan(&i.ID, &i.Status, &i.UpdatedAt)
 	return i, err
 }

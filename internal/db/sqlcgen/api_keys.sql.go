@@ -22,9 +22,10 @@ INSERT INTO public.api_keys (
   key_salt,
   key_hash,
   scopes,
-  expires_at
+  expires_at,
+  created_by_key_id
 )
-VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
 RETURNING
   id,
   tenant_id,
@@ -36,33 +37,36 @@ RETURNING
   revoked_at,
   last_used_at,
   created_at,
-  updated_at
+  updated_at,
+  created_by_key_id
 `
 
 type CreateAPIKeyParams struct {
-	ID          uuid.UUID  `json:"id"`
-	TenantID    uuid.UUID  `json:"tenant_id"`
-	Environment string     `json:"environment"`
-	Name        string     `json:"name"`
-	KeyPrefix   string     `json:"key_prefix"`
-	KeySalt     []byte     `json:"key_salt"`
-	KeyHash     []byte     `json:"key_hash"`
-	Scopes      []string   `json:"scopes"`
-	ExpiresAt   *time.Time `json:"expires_at"`
+	ID             uuid.UUID  `json:"id"`
+	TenantID       uuid.UUID  `json:"tenant_id"`
+	Environment    string     `json:"environment"`
+	Name           string     `json:"name"`
+	KeyPrefix      string     `json:"key_prefix"`
+	KeySalt        []byte     `json:"key_salt"`
+	KeyHash        []byte     `json:"key_hash"`
+	Scopes         []string   `json:"scopes"`
+	ExpiresAt      *time.Time `json:"expires_at"`
+	CreatedByKeyID *uuid.UUID `json:"created_by_key_id"`
 }
 
 type CreateAPIKeyRow struct {
-	ID          uuid.UUID  `json:"id"`
-	TenantID    uuid.UUID  `json:"tenant_id"`
-	Environment string     `json:"environment"`
-	Name        string     `json:"name"`
-	KeyPrefix   string     `json:"key_prefix"`
-	Scopes      []string   `json:"scopes"`
-	ExpiresAt   *time.Time `json:"expires_at"`
-	RevokedAt   *time.Time `json:"revoked_at"`
-	LastUsedAt  *time.Time `json:"last_used_at"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+	ID             uuid.UUID  `json:"id"`
+	TenantID       uuid.UUID  `json:"tenant_id"`
+	Environment    string     `json:"environment"`
+	Name           string     `json:"name"`
+	KeyPrefix      string     `json:"key_prefix"`
+	Scopes         []string   `json:"scopes"`
+	ExpiresAt      *time.Time `json:"expires_at"`
+	RevokedAt      *time.Time `json:"revoked_at"`
+	LastUsedAt     *time.Time `json:"last_used_at"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+	CreatedByKeyID *uuid.UUID `json:"created_by_key_id"`
 }
 
 func (q *Queries) CreateAPIKey(ctx context.Context, arg CreateAPIKeyParams) (CreateAPIKeyRow, error) {
@@ -76,6 +80,7 @@ func (q *Queries) CreateAPIKey(ctx context.Context, arg CreateAPIKeyParams) (Cre
 		arg.KeyHash,
 		arg.Scopes,
 		arg.ExpiresAt,
+		arg.CreatedByKeyID,
 	)
 	var i CreateAPIKeyRow
 	err := row.Scan(
@@ -90,6 +95,7 @@ func (q *Queries) CreateAPIKey(ctx context.Context, arg CreateAPIKeyParams) (Cre
 		&i.LastUsedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.CreatedByKeyID,
 	)
 	return i, err
 }
@@ -106,23 +112,25 @@ SELECT
   revoked_at,
   last_used_at,
   created_at,
-  updated_at
+  updated_at,
+  created_by_key_id
 FROM public.api_keys
 WHERE id = $1
 `
 
 type GetAPIKeyByIDRow struct {
-	ID          uuid.UUID  `json:"id"`
-	TenantID    uuid.UUID  `json:"tenant_id"`
-	Environment string     `json:"environment"`
-	Name        string     `json:"name"`
-	KeyPrefix   string     `json:"key_prefix"`
-	Scopes      []string   `json:"scopes"`
-	ExpiresAt   *time.Time `json:"expires_at"`
-	RevokedAt   *time.Time `json:"revoked_at"`
-	LastUsedAt  *time.Time `json:"last_used_at"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+	ID             uuid.UUID  `json:"id"`
+	TenantID       uuid.UUID  `json:"tenant_id"`
+	Environment    string     `json:"environment"`
+	Name           string     `json:"name"`
+	KeyPrefix      string     `json:"key_prefix"`
+	Scopes         []string   `json:"scopes"`
+	ExpiresAt      *time.Time `json:"expires_at"`
+	RevokedAt      *time.Time `json:"revoked_at"`
+	LastUsedAt     *time.Time `json:"last_used_at"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+	CreatedByKeyID *uuid.UUID `json:"created_by_key_id"`
 }
 
 func (q *Queries) GetAPIKeyByID(ctx context.Context, id uuid.UUID) (GetAPIKeyByIDRow, error) {
@@ -140,6 +148,7 @@ func (q *Queries) GetAPIKeyByID(ctx context.Context, id uuid.UUID) (GetAPIKeyByI
 		&i.LastUsedAt,
 		&i.CreatedAt,
 		&i.UpdatedAt,
+		&i.CreatedByKeyID,
 	)
 	return i, err
 }
@@ -156,27 +165,50 @@ SELECT
   revoked_at,
   last_used_at,
   created_at,
-  updated_at
+  updated_at,
+  created_by_key_id
 FROM public.api_keys
+WHERE tenant_id = $1
+  AND environment = $2
+  AND (
+    $3::timestamptz IS NULL
+    OR (created_at, id) < ($3::timestamptz, $4::uuid)
+  )
 ORDER BY created_at DESC, id DESC
+LIMIT $5
 `
 
-type ListAPIKeysRow struct {
-	ID          uuid.UUID  `json:"id"`
+type ListAPIKeysParams struct {
 	TenantID    uuid.UUID  `json:"tenant_id"`
 	Environment string     `json:"environment"`
-	Name        string     `json:"name"`
-	KeyPrefix   string     `json:"key_prefix"`
-	Scopes      []string   `json:"scopes"`
-	ExpiresAt   *time.Time `json:"expires_at"`
-	RevokedAt   *time.Time `json:"revoked_at"`
-	LastUsedAt  *time.Time `json:"last_used_at"`
-	CreatedAt   time.Time  `json:"created_at"`
-	UpdatedAt   time.Time  `json:"updated_at"`
+	CursorTime  *time.Time `json:"cursor_time"`
+	CursorID    *uuid.UUID `json:"cursor_id"`
+	PageLimit   int32      `json:"page_limit"`
 }
 
-func (q *Queries) ListAPIKeys(ctx context.Context) ([]ListAPIKeysRow, error) {
-	rows, err := q.db.Query(ctx, listAPIKeys)
+type ListAPIKeysRow struct {
+	ID             uuid.UUID  `json:"id"`
+	TenantID       uuid.UUID  `json:"tenant_id"`
+	Environment    string     `json:"environment"`
+	Name           string     `json:"name"`
+	KeyPrefix      string     `json:"key_prefix"`
+	Scopes         []string   `json:"scopes"`
+	ExpiresAt      *time.Time `json:"expires_at"`
+	RevokedAt      *time.Time `json:"revoked_at"`
+	LastUsedAt     *time.Time `json:"last_used_at"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+	CreatedByKeyID *uuid.UUID `json:"created_by_key_id"`
+}
+
+func (q *Queries) ListAPIKeys(ctx context.Context, arg ListAPIKeysParams) ([]ListAPIKeysRow, error) {
+	rows, err := q.db.Query(ctx, listAPIKeys,
+		arg.TenantID,
+		arg.Environment,
+		arg.CursorTime,
+		arg.CursorID,
+		arg.PageLimit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -196,6 +228,7 @@ func (q *Queries) ListAPIKeys(ctx context.Context) ([]ListAPIKeysRow, error) {
 			&i.LastUsedAt,
 			&i.CreatedAt,
 			&i.UpdatedAt,
+			&i.CreatedByKeyID,
 		); err != nil {
 			return nil, err
 		}
@@ -205,6 +238,28 @@ func (q *Queries) ListAPIKeys(ctx context.Context) ([]ListAPIKeysRow, error) {
 		return nil, err
 	}
 	return items, nil
+}
+
+const lockAPIKeyForGrant = `-- name: LockAPIKeyForGrant :one
+SELECT scopes, expires_at
+FROM public.api_keys
+WHERE id = $1
+  AND revoked_at IS NULL
+  AND (expires_at IS NULL OR expires_at > now())
+FOR SHARE
+`
+
+type LockAPIKeyForGrantRow struct {
+	Scopes    []string   `json:"scopes"`
+	ExpiresAt *time.Time `json:"expires_at"`
+}
+
+// Holds off a concurrent revoke until the grant commits.
+func (q *Queries) LockAPIKeyForGrant(ctx context.Context, id uuid.UUID) (LockAPIKeyForGrantRow, error) {
+	row := q.db.QueryRow(ctx, lockAPIKeyForGrant, id)
+	var i LockAPIKeyForGrantRow
+	err := row.Scan(&i.Scopes, &i.ExpiresAt)
+	return i, err
 }
 
 const revokeAPIKey = `-- name: RevokeAPIKey :one

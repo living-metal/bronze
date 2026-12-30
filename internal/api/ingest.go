@@ -16,6 +16,7 @@ import (
 
 	"github.com/living-metal/bronze/internal/ingest"
 	"github.com/living-metal/bronze/internal/logging"
+	"github.com/living-metal/bronze/internal/ratelimit"
 )
 
 const (
@@ -110,7 +111,11 @@ func handleIngest(ingester Ingester, maxBodyBytes int64, maxConcurrent int, inge
 }
 
 func writeIngestError(w http.ResponseWriter, logger *slog.Logger, err error) {
+	var limited *ingest.RateLimitError
 	switch {
+	case errors.As(err, &limited):
+		w.Header().Set("Retry-After", ratelimit.RetryAfterSeconds(limited.RetryAfter))
+		writeProblem(w, logger, http.StatusTooManyRequests, "Too Many Requests", "webhook rate limit exceeded for this tenant")
 	case errors.Is(err, ingest.ErrSourceNotFound):
 		writeProblem(w, logger, http.StatusNotFound, "Not Found", "webhook source not found")
 	case errors.Is(err, ingest.ErrSourcePaused):
@@ -195,6 +200,14 @@ func (s *Server) registerIngestOpenAPI() {
 		},
 	}
 
+	rateLimitedResp := problemResp("Signed webhooks exceed the tenant's rate limit (Retry-After set).")
+	rateLimitedResp.Headers = map[string]*huma.Param{
+		"Retry-After": {
+			Description: "Seconds to wait before sending the webhook again.",
+			Schema:      &huma.Schema{Type: huma.TypeString},
+		},
+	}
+
 	oa.AddOperation(&huma.Operation{
 		OperationID: "ingest-webhook",
 		Method:      http.MethodPost,
@@ -259,6 +272,7 @@ func (s *Server) registerIngestOpenAPI() {
 			"404": problemResp("Webhook source not found, disabled or tenant suspended."),
 			"413": problemResp("Webhook payload exceeds maximum allowed size."),
 			"422": problemResp("Configured source provider is not supported."),
+			"429": rateLimitedResp,
 			"500": problemResp("Unexpected server or persistence failure."),
 			"503": serviceUnavailableResp,
 		},

@@ -14,6 +14,15 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
+// API key scopes accepted by the api_keys_scopes_check constraint.
+const (
+	ScopeAdmin   = "admin"
+	ScopeRead    = "read"
+	ScopeIngest  = "ingest"
+	ScopeReplay  = "replay"
+	ScopePayload = "payload"
+)
+
 // RowQuerier is the minimal pgx query interface satisfied by *pgxpool.Pool,
 // *pgx.Conn and pgx.Tx for invoking pre-auth SECURITY DEFINER lookup functions.
 type RowQuerier interface {
@@ -118,9 +127,9 @@ func (k AuthenticatedAPIKey) VerifyHash(candidateHash []byte) bool {
 	return subtle.ConstantTimeCompare(candidateHash, k.KeyHash) == 1
 }
 
-// HasScope reports whether the key grants the requested scope (or admin).
+// HasScope reports whether the key grants the requested scope. Admin implies every scope except ScopePayload.
 func (k AuthenticatedAPIKey) HasScope(scope string) bool {
-	return slices.Contains(k.Scopes, "admin") || slices.Contains(k.Scopes, scope)
+	return slices.Contains(k.Scopes, scope) || (scope != ScopePayload && slices.Contains(k.Scopes, ScopeAdmin))
 }
 
 // TenantContext returns the RLS TenantContext derived from the authenticated key.

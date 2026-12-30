@@ -7,10 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"strings"
 	"time"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -21,6 +18,7 @@ import (
 	"github.com/living-metal/bronze/internal/crypto"
 	"github.com/living-metal/bronze/internal/db"
 	"github.com/living-metal/bronze/internal/db/sqlcgen"
+	"github.com/living-metal/bronze/internal/domain"
 	"github.com/living-metal/bronze/internal/ledger"
 	"github.com/living-metal/bronze/internal/logging"
 	"github.com/living-metal/bronze/internal/netguard"
@@ -40,8 +38,6 @@ const (
 	// PayloadModeRaw delivers the original provider payload.
 	PayloadModeRaw = "raw"
 
-	maxNameLength = 128
-
 	// resumeBatchSize caps how many deliveries one transaction resumes, and so how long it holds the route lock.
 	resumeBatchSize = 500
 
@@ -58,6 +54,8 @@ var (
 	ErrRouteNotFound = errors.New("route not found")
 	// ErrInvalidRoute indicates route input or list parameters that violate route constraints.
 	ErrInvalidRoute = errors.New("invalid route")
+	// ErrPayloadScopeRequired indicates a change that would send raw payloads somewhere new, made with a key that may not read them.
+	ErrPayloadScopeRequired = errors.New(`a raw route needs a key with the "payload" scope`)
 	// ErrInvalidCursor indicates a malformed pagination cursor. It is the ledger package's
 	// sentinel, so errors from ledger.DecodeCursor match it.
 	ErrInvalidCursor = ledger.ErrInvalidCursor
@@ -122,6 +120,7 @@ type CreateRouteInput struct {
 	RateLimitPerSec         int32
 	BreakerFailureThreshold int32
 	BreakerCooldownSeconds  int32
+	AllowRawPayload         bool // true when the caller's key holds the payload scope
 }
 
 // UpdateRouteInput carries PATCH semantics: nil fields keep their current value.
@@ -136,6 +135,7 @@ type UpdateRouteInput struct {
 	RateLimitPerSec         *int32
 	BreakerFailureThreshold *int32
 	BreakerCooldownSeconds  *int32
+	AllowRawPayload         bool // true when the caller's key holds the payload scope
 }
 
 // CreateRouteResult is the only response that ever carries the route's initial signing secret.
@@ -235,7 +235,7 @@ func NewPostgresService(pool *pgxpool.Pool, riverClient RiverInserter, keyring *
 }
 
 // CreateRoute persists an active route, its first revision and its breaker state atomically.
-// The returned signing secret cannot be retrieved again.
+// The returned signing secret cannot be retrieved again. A raw route needs AllowRawPayload.
 func (s *PostgresService) CreateRoute(ctx context.Context, tenantCtx db.TenantContext, input CreateRouteInput) (CreateRouteResult, error) {
 	routeID, err := db.NewID()
 	if err != nil {
@@ -260,6 +260,9 @@ func (s *PostgresService) CreateRoute(ctx context.Context, tenantCtx db.TenantCo
 	}
 	if vErr := normalizeRoute(&route); vErr != nil {
 		return CreateRouteResult{}, vErr
+	}
+	if route.PayloadMode == PayloadModeRaw && !input.AllowRawPayload {
+		return CreateRouteResult{}, ErrPayloadScopeRequired
 	}
 	secret, ciphertext, keyVersion, err := s.newSigningSecret(tenantCtx, routeID)
 	if err != nil {
@@ -403,6 +406,7 @@ func (s *PostgresService) ListRoutes(ctx context.Context, tenantCtx db.TenantCon
 }
 
 // UpdateRoute applies input to the route and records the result as a new immutable revision.
+// Without AllowRawPayload, a raw route keeps its destination and a canonical one cannot become raw.
 // Deliveries already planned keep the revision they were planned under.
 func (s *PostgresService) UpdateRoute(ctx context.Context, tenantCtx db.TenantContext, id uuid.UUID, input UpdateRouteInput) (RouteRecord, error) {
 	var record RouteRecord
@@ -412,6 +416,7 @@ func (s *PostgresService) UpdateRoute(ctx context.Context, tenantCtx db.TenantCo
 		if lockErr != nil {
 			return lockErr
 		}
+		oldMode, oldDestination := route.PayloadMode, route.DestinationUrl // read under the lock, so no concurrent change slips past the check
 
 		patch(&route.Name, input.Name)
 		patch(&route.DestinationUrl, input.DestinationURL)
@@ -425,6 +430,10 @@ func (s *PostgresService) UpdateRoute(ctx context.Context, tenantCtx db.TenantCo
 		patch(&route.BreakerCooldownSeconds, input.BreakerCooldownSeconds)
 		if vErr := normalizeRoute(&route); vErr != nil {
 			return vErr
+		}
+		if route.PayloadMode == PayloadModeRaw && !input.AllowRawPayload &&
+			(oldMode != PayloadModeRaw || oldDestination != route.DestinationUrl) {
+			return ErrPayloadScopeRequired
 		}
 		route.CurrentRevision++
 
@@ -627,12 +636,11 @@ func (s *PostgresService) newSigningSecret(tenantCtx db.TenantContext, routeID u
 
 // normalizeRoute validates r's configurable fields and rewrites name and filter to their stored form.
 func normalizeRoute(r *sqlcgen.Route) error {
-	r.Name = strings.TrimSpace(r.Name)
-	if r.Name == "" || !utf8.ValidString(r.Name) || utf8.RuneCountInString(r.Name) > maxNameLength ||
-		strings.ContainsFunc(r.Name, unicode.IsControl) {
-		return fmt.Errorf("%w: name must be 1 to %d characters without control characters", ErrInvalidRoute, maxNameLength)
+	var err error
+	if r.Name, err = domain.NormalizeName(r.Name); err != nil {
+		return fmt.Errorf("%w: %w", ErrInvalidRoute, err)
 	}
-	if _, err := netguard.ValidateDestinationURL(r.DestinationUrl); err != nil {
+	if _, err = netguard.ValidateDestinationURL(r.DestinationUrl); err != nil {
 		return fmt.Errorf("%w: %w", ErrInvalidRoute, err)
 	}
 	if r.PayloadMode != PayloadModeCanonical && r.PayloadMode != PayloadModeRaw {

@@ -173,6 +173,15 @@ type Config struct {
 	Mapping               *CompiledMapping
 }
 
+// IdentityPaths returns the configured JSONPaths of the event ID and event type. An unmapped one is empty,
+// not its default "$.id" or "$.type", because the default also rejects a body with a key like "ID" or "Type".
+func (c Config) IdentityPaths() (eventID, eventType string) {
+	if c.Mapping == nil {
+		return "", ""
+	}
+	return c.Mapping.ExternalEventID.String(), c.Mapping.EventType.String()
+}
+
 // CompiledMapping holds pre-parsed JSONPath ASTs and validated enum lookup tables.
 type CompiledMapping struct {
 	ExternalEventID        JSONPath

@@ -649,7 +649,7 @@ func TestDeliveryIntegration_DisabledRoutePauseResumeAndRevisionApproval(t *test
 	tc, sourceID := env.provisionTenant(t)
 	rcv := newReceiver()
 	w := env.newWorker(t, delivery.WorkerOptions{Transport: rcv})
-	routeID, _ := env.createRoute(t, tc, routing.CreateRouteInput{Name: "Raw", DestinationURL: billingURL, PayloadMode: "raw", MaxAttempts: 2})
+	routeID, _ := env.createRoute(t, tc, routing.CreateRouteInput{Name: "Raw", DestinationURL: billingURL, PayloadMode: "raw", AllowRawPayload: true, MaxAttempts: 2})
 	body := saleBody("evt_pause", "ch_pause")
 	env.ingestSale(t, tc, sourceID, body)
 	d := env.onlyDelivery(t, tc, routeID)
@@ -695,7 +695,7 @@ func TestDeliveryIntegration_DisabledRoutePauseResumeAndRevisionApproval(t *test
 	// Editing the route does not redirect a delivery planned under revision 1.
 	rcv.script(billingURL, 500)
 	newURL := analyticsURL
-	if r := must[routing.RouteRecord](t)(env.routes.UpdateRoute(ctx, tc, routeID, routing.UpdateRouteInput{DestinationURL: &newURL})); r.CurrentRevision != 2 {
+	if r := must[routing.RouteRecord](t)(env.routes.UpdateRoute(ctx, tc, routeID, routing.UpdateRouteInput{DestinationURL: &newURL, AllowRawPayload: true})); r.CurrentRevision != 2 {
 		t.Fatalf("CurrentRevision = %d, want 2", r.CurrentRevision)
 	}
 	wait := wantSnooze(t, run())

@@ -413,6 +413,13 @@ func (c *SourceCache) loadAndCache(ctx context.Context, sourceID uuid.UUID, mark
 		lastRefresh = prev.lastRefresh
 		wipeCachedSource(&prev.source)
 	}
+	if cached.Context.Status == "paused" {
+		// Not stored, so the first webhook after a resume is served without waiting for the TTL.
+		delete(c.entries, sourceID)
+		c.mu.Unlock()
+		wipeCachedSource(&cached)
+		return cached, nil
+	}
 	if markRefresh {
 		lastRefresh = now
 	}
